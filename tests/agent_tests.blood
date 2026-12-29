@@ -176,3 +176,33 @@ test "Agentes sends the texts that the person compared, not newer ones" {
     s.on(.Connect { id: "grok", take: false })
     assert s.jobs.is_empty()
 }
+
+test "CLAUDE.md names the other agents that read it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let home = t.home.clone()
+        let dir = "$home/Developer/agent-globals"
+        let claude = "claude/CLAUDE.md"
+        let _ = l.sh("mkdir -p .claude .codex .config/opencode .config/amp .grok; echo todos > .codex/AGENTS.md", home)?
+        // Nobody reads a file that is not there.
+        let none = scan_globals(t, dir)
+        assert [a.id.clone() for a in none.agents if a.reads(none, claude)].is_empty()
+        let _ = l.sh("echo claude > .claude/CLAUDE.md", home)?
+        let loose = scan_globals(t, dir)
+        assert [a.id.clone() for a in loose.agents if a.reads(loose, claude)] == ["claude", "opencode", "grok"]
+        let _ = adopt(t, dir, false)?
+        let before = scan_globals(t, dir)
+        assert [a.id.clone() for a in before.agents if a.reads(before, claude)] == ["claude", "opencode", "grok"]
+        assert [a.id.clone() for a in before.agents if a.reads(before, SHARED)] == ["codex"]
+        // Once connected, OpenCode leaves CLAUDE.md and Grok reads both.
+        let _ = connect(t, dir, ConnectRequest { id: "opencode", base: "todos\n" })?
+        let _ = connect(t, dir, ConnectRequest { id: "grok", base: "todos\n" })?
+        let after = scan_globals(t, dir)
+        assert [a.id.clone() for a in after.agents if a.reads(after, claude)] == ["claude", "grok"]
+        assert [a.id.clone() for a in after.agents if a.reads(after, SHARED)] == ["codex", "opencode", "grok"]
+        assert listed(["Claude", "Grok"]) == "Claude y Grok" && listed(["Claude", "OpenCode", "Grok"]) == "Claude, OpenCode y Grok"
+    }
+}

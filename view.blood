@@ -352,7 +352,7 @@ fn short_live(g: GlobalDoc) -> str {
 fn global_readers(mut v: ui.View<Msg>, k: Look, g: Globals, path: str) {
     let names = [a.name.clone() for a in g.agents if a.reads(g, path)]
     if names.is_empty() { chip(mut v, "nobody", "Nadie lo lee", k.sun); return }
-    chip(mut v, "readers", if names.len() == 1 { "${names[0]} lo lee" } else { "${some_of(names)} lo leen" }, if path == SHARED { k.sky } else { k.lavender })
+    chip(mut v, "readers", if names.len() == 1 { "${names[0]} lo lee" } else { "${listed(names)} lo leen" }, if path == SHARED { k.sky } else { k.lavender })
 }
 
 fn repo_card(s: State, r: Repo, k: Look, mut v: ui.View<Msg>) {
@@ -1198,6 +1198,12 @@ fn talk_intro(s: State, ask: str, k: Look, mut v: ui.View<Msg>) {
     }
     // A click on one would replace what the person is writing.
     if !ideas.is_empty() && (ask.trim().is_empty() || ideas.contains(ask)) { examples(ideas, k, mut v) }
+}
+
+/// Two or more names as a sentence says them: "Claude, OpenCode y Grok".
+fn listed(names: Vec<str>) -> str {
+    let last = names.len() - 1
+    "${std.text.join([names[i].clone() for i in 0..last], ", ")} y ${names[last]}"
 }
 
 /// The first names of a list, and how many are left.

@@ -229,12 +229,17 @@ pub fn Globals.shared(g: Globals) -> str {
 }
 
 /// Whether an agent reads the global file that Kokumi shows as `path`: through a link to the globals
-/// repo, or because it is the agent's own file.
+/// repo, because it is the agent's own file, or because it reads Claude's too.
 pub fn Agent.reads(a: Agent, g: Globals, path: str) -> bool {
+    if path == "claude/CLAUDE.md" && a.reads_claude() { return (g.docs.find_index { d => d.path == path && !(d.state is .Absent) }).is_some() }
     if a.path != path || !a.hidden_by.is_empty() { return false }
     for d in g.docs { if d.path == path { return a.state is .Linked && d.state is .Linked || !(a.state is .Absent) && a.live == d.live } }
     false
 }
+
+/// Whether an agent that is not Claude also loads ~/.claude/CLAUDE.md: Grok always does, and OpenCode
+/// only while it has no AGENTS.md of its own.
+fn Agent.reads_claude(a: Agent) -> bool { a.id == "grok" || a.id == "opencode" && a.state is .Absent }
 
 /// What an agent reads today, for its row in Agentes. What is broken, or says something
 /// else than AGENTS.md, is a warning: not being connected is a choice.
