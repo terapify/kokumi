@@ -76,6 +76,7 @@ No hay una ruta estándar para un `AGENTS.md` global. **Agentes** muestra los qu
 | OpenCode | `~/.config/opencode/AGENTS.md`; si no existe, `~/.claude/CLAUDE.md` |
 | Grok | `~/.grok/AGENTS.md` y `~/.claude/CLAUDE.md` |
 | Amp | `~/.config/amp/AGENTS.md` y `~/.config/AGENTS.md` |
+| Antigravity | `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md` y los mismos dos nombres en `~/.gemini/config/` |
 
 - **Conectar** pone un enlace a tu `AGENTS.md` en la ruta de ese agente. Desde ahí lee cada cambio que guardes.
 - **Comparar** aparece si el agente ya tiene su propio archivo. Ves las diferencias y eliges cuál texto se queda; Kokumi guarda una copia del otro.
@@ -83,7 +84,7 @@ No hay una ruta estándar para un `AGENTS.md` global. **Agentes** muestra los qu
 
 Si un enlace está roto o un agente lee algo distinto a tu `AGENTS.md`, **Agentes** muestra un triángulo de aviso en la barra lateral. No estar conectado no cuenta como aviso.
 
-Kokumi reconoce a un agente por su carpeta de configuración, así que uno que desinstalaste puede seguir en la lista. No revisa su sesión ni su cuenta.
+Kokumi reconoce a un agente por su carpeta de configuración, así que uno que desinstalaste puede seguir en la lista. Antigravity aparece si usas su CLI (`agy`), pero su app y su IDE leen el mismo `~/.gemini/AGENTS.md`. No revisa su sesión ni su cuenta.
 
 En el chat de un global, Claude también puede leer tu otro global y los repos que ves en Kokumi. Si necesitas que haga más, está el [acceso completo](#acceso-completo).
 

@@ -27,6 +27,8 @@ fn agent_spots(t: Tools) -> Vec<Spot> {
         Spot { id: "opencode", name: "OpenCode", folder: "$h/.config/opencode", live: "$h/.config/opencode/AGENTS.md", path: SHARED.clone() },
         Spot { id: "grok", name: "Grok", folder: "$h/.grok", live: "$h/.grok/AGENTS.md", path: SHARED.clone() },
         Spot { id: "amp", name: "Amp", folder: "$h/.config/amp", live: "$h/.config/amp/AGENTS.md", path: SHARED.clone() },
+        // Its CLI's own folder: Gemini CLI and the Antigravity apps use ~/.gemini too.
+        Spot { id: "antigravity", name: "Antigravity", folder: "$h/.gemini/antigravity-cli", live: "$h/.gemini/AGENTS.md", path: SHARED.clone() },
     ]
 }
 
@@ -49,6 +51,10 @@ fn scan_agents(t: Tools, dir: str) -> Vec<Agent> needs { std.sys.Fs } {
         }
         if p.id == "codex" && says_something("${p.folder}/AGENTS.override.md") { a.hidden_by = "~/.codex/AGENTS.override.md" }
         if p.id == "amp" && says_something("${t.home}/.config/AGENTS.md") { a.also = "~/.config/AGENTS.md" }
+        if p.id == "antigravity" {
+            let more: Vec<str> = ["~/.gemini/GEMINI.md", "~/.gemini/config/AGENTS.md", "~/.gemini/config/GEMINI.md"]
+            a.also = std.text.join([f.clone() for f in more if says_something(from_home(t, f))], " y ")
+        }
         out.push(move a)
     }
     out

@@ -119,6 +119,29 @@ test "someone without global files starts from an empty AGENTS.md, and no agent 
     }
 }
 
+test "Antigravity is found by the folder of its CLI, and adds up its other files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let home = t.home.clone()
+        let dir = "$home/Developer/agent-globals"
+        // Gemini CLI and the Antigravity apps also leave a ~/.gemini.
+        let _ = l.sh("mkdir -p .codex .gemini/config; echo todos > .codex/AGENTS.md; touch .gemini/GEMINI.md", home)?
+        let _ = adopt(t, dir, false)?
+        assert agent_in(scan_globals(t, dir), "antigravity").id == "none"
+        let _ = l.sh("mkdir .gemini/antigravity-cli", home)?
+        let found = agent_in(scan_globals(t, dir), "antigravity")
+        assert found.state is .Absent && found.also == ""
+        let _ = connect(t, dir, ConnectRequest { id: "antigravity", base: "todos\n" })?
+        assert l.sh("readlink .gemini/AGENTS.md", home)? == "$dir/codex/AGENTS.md"
+        let _ = l.sh("echo x > .gemini/GEMINI.md; echo x > .gemini/config/AGENTS.md", home)?
+        let both = agent_in(scan_globals(t, dir), "antigravity")
+        assert both.state is .Linked && both.also == "~/.gemini/GEMINI.md y ~/.gemini/config/AGENTS.md"
+    }
+}
+
 test "a repo that has no AGENTS.md yet takes the one of Codex, and says it once" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kokumi")?

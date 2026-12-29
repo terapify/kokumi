@@ -104,7 +104,7 @@ fn agents_page(s: State, k: Look, mut v: ui.View<Msg>) {
     page(mut v) { mut v =>
         page_title(mut v, k, "Agentes", "Qué instrucciones globales lee cada agente que encontré en tu Mac.")
         v.spacer("gap", .Fill, .Fixed(6.0))
-        if g.agents.is_empty() { words(mut v, "none", "No encontré la carpeta de ningún agente que Kokumi conozca: Claude, Codex, OpenCode, Grok o Amp.", 13.0, ui.FACE_REGULAR, k.muted) }
+        if g.agents.is_empty() { words(mut v, "none", "No encontré la carpeta de ningún agente que Kokumi conozca: Claude, Codex, OpenCode, Grok, Amp o Antigravity.", 13.0, ui.FACE_REGULAR, k.muted) }
         if !g.ready { card(mut v, k, "adopt") { mut v =>
             setting(mut v, k, "a", "Primero guarda tus globales en un repo", "Ahí vive el AGENTS.md que comparten los agentes que conectes.") { mut v =>
                 button(mut v, k, "b", "Guardarlos en un repo…", .Plain, .AskAdopt)

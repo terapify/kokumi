@@ -119,7 +119,7 @@ pub struct Agent {
     pub text: str = ""
     /// A file it reads instead of this one, or "".
     pub hidden_by: str = ""
-    /// Another file it reads as well, or "".
+    /// Other files it reads as well, or "".
     pub also: str = ""
     /// Why Kokumi cannot connect it, or "".
     pub problem: str = ""
