@@ -18,11 +18,12 @@ Antes de dar algo por terminado, corre `check` y `test`.
 
 ## Probar sin tocar archivos reales
 
-- Abre la app y usa la línea de comandos siempre con otro home: `KOKUMI_HOME=/ruta/temporal ./kokumi`. Sin eso lee los globales y el historial de la persona, y hace `git fetch` en todos sus repos.
+- Para ver la app, usa `tools/lab.sh` después de `blood build --dev`: la abre con repos inventados y con un `claude` y un `gh` falsos. Con `"wait:500|click:60,404|shot:/tmp/a.png"` repite esos pasos y se cierra; la lista de pasos está en `tools/drive.m`.
+- Para la línea de comandos, usa siempre otro home: `KOKUMI_HOME=/ruta/temporal ./kokumi scan`. Sin eso lee los globales y el historial de la persona, y puede consultar sus repos.
 - No uses `open -b app.kokumi.mac`: abre la app instalada con el home real.
-- En un home temporal `claude` no tiene sesión. Pon programas falsos de `claude` y `gh` al principio del `PATH`, como hace `lab` en `tests/core_tests.blood`.
+- En el laboratorio no hagas clic en **Abrir en GitHub** ni en **Ver PR**: abren el navegador de la persona.
 - No reemplaces `build/Kokumi.app` mientras esté abierta: `pgrep -fl 'Kokumi.app/Contents/MacOS'`.
-- Las capturas de `docs/` se hacen solo con repos y datos inventados.
+- Si cambia algo que sale en las imágenes del README, hazlas otra vez con `tools/docs.sh` (necesita `ffmpeg`) y míralas antes del commit. Nunca uses capturas con datos reales.
 
 ## Cómo está armado
 
