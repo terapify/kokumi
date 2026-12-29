@@ -1,0 +1,207 @@
+/// Colors and the few controls every screen shares.
+namespace kokumi
+
+/// A label's background and the color of its words, already checked to read well together.
+@derive(Copy)
+pub struct Tint { pub bg: ui.Color, pub ink: ui.Color }
+
+/// Four colors the native editor needs as plain numbers.
+@derive(Copy)
+pub struct Inks { pub bg: u32, pub raised: u32, pub text: u32, pub muted: u32, pub accent: u32 }
+
+@derive(Copy)
+pub struct Look {
+    pub bg: ui.Color
+    pub side: ui.Color
+    pub raised: ui.Color
+    pub line: ui.Color
+    /// Behind the selected row.
+    pub picked: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    /// Links, main buttons and whatever else can be pressed.
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    /// The brand blue. Too light for words on white, so it only fills shapes.
+    pub brand: ui.Color
+    pub good: ui.Color
+    pub warn: ui.Color
+    pub bad: ui.Color
+    pub blush: Tint
+    pub sun: Tint
+    pub lavender: Tint
+    pub sky: Tint
+    pub mint: Tint
+    pub mist: Tint
+    pub kit: ui.tokens.Theme
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn tint(bg: u32, ink: u32) -> Tint { Tint { bg: rgb(bg), ink: rgb(ink) } }
+
+pub fn Inks.of(dark: bool) -> Inks {
+    if dark { Inks { bg: 0x10122e, raised: 0x1a1d44, text: 0xf2f6fc, muted: 0xa9b4ca, accent: 0x8cc4ff } }
+    else { Inks { bg: 0xffffff, raised: 0xf2f6fc, text: 0x0d0f35, muted: 0x5e6678, accent: 0x0062c4 } }
+}
+
+/// The colors of the app, for light and dark.
+pub fn Look.of(dark: bool) -> Look {
+    let n = Inks.of(dark)
+    if dark {
+        Look {
+            bg: rgb(n.bg), side: rgb(0x0b0d26), raised: rgb(n.raised), line: rgb(0x2a2e60), picked: rgb(0x272c62)
+            text: rgb(n.text), muted: rgb(n.muted), accent: rgb(n.accent), on_accent: rgb(0x0d0f35), brand: rgb(0x0085ff)
+            good: rgb(0x7fdcb0), warn: rgb(0xffe599), bad: rgb(0xff9ba6)
+            blush: tint(0x4d2140, 0xffc2ca), sun: tint(0x4a3f1e, 0xffe599), lavender: tint(0x352c6b, 0xdccfff)
+            sky: tint(0x163d6b, 0xb5dbff), mint: tint(0x174a43, 0xa4ebcb), mist: tint(0x2a2e60, 0xc9d2e3), kit: .Dark
+        }
+    } else {
+        Look {
+            bg: rgb(n.bg), side: rgb(0xf7faff), raised: rgb(n.raised), line: rgb(0xd9e2ee), picked: rgb(0xdceaff)
+            text: rgb(n.text), muted: rgb(n.muted), accent: rgb(n.accent), on_accent: rgb(0xffffff), brand: rgb(0x0085ff)
+            good: rgb(0x157f4f), warn: rgb(0x8a5200), bad: rgb(0xb42318)
+            blush: tint(0xffe4e9, 0xb42318), sun: tint(0xffe599, 0x5e4500), lavender: tint(0xede5ff, 0x3b4255)
+            sky: tint(0xe0f6ff, 0x0056ad), mint: tint(0xddf5ec, 0x0f6a41), mist: tint(0xe0e7f1, 0x3b4255), kit: .Light
+        }
+    }
+}
+
+pub fn Look.level(k: Look, l: Level) -> ui.Color {
+    match l { .Info => k.muted, .Warn => k.warn, .Bad => k.bad }
+}
+
+fn words(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text(key, s, st)
+}
+
+/// One line that is cut instead of wrapped.
+fn one_line(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(size * 1.5), align: .Center, style: clip }) { mut v =>
+        words(mut v, "t", s, size, face, color)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Act { Main, Plain, Quiet, Danger }
+
+fn button(mut v: ui.View<Msg>, k: Look, key: str, label: str, act: Act, move msg: Msg) {
+    let (bg, fg, border) = match act {
+        .Main => (k.accent, k.on_accent, k.accent)
+        .Plain => (k.raised, k.text, k.line)
+        .Quiet => (ui.Color.clear(), k.muted, ui.Color.clear())
+        .Danger => (k.raised, k.bad, k.line)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, k.text, 0.10)), pressed_bg: .Some(ui.Color.over_srgb(bg, k.text, 0.18))
+        border_w: 1.0, border: .Some(border), color: .Some(fg), radius: 7.0
+        pad: ui.Insets.xy(12.0, 5.0), font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    })
+    v.button_box(key, label, .Hug, .Fixed(28.0), st, move msg)
+}
+
+/// A button that cannot be pressed yet.
+fn idle_button(mut v: ui.View<Msg>, k: Look, key: str, label: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(k.raised), color: .Some(k.muted), radius: 7.0, border_w: 1.0, border: .Some(k.line)
+        pad: ui.Insets.xy(12.0, 5.0), font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    })
+    v.text_box(key, label, .Hug, .Fixed(28.0), st)
+    v.describe(ui.DISABLED, "")
+}
+
+fn tab_button(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let bg = if on { k.picked } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(if on { k.picked } else { k.raised }), pressed_bg: .Some(k.line), radius: 7.0
+        color: .Some(if on { k.text } else { k.muted }), pad: ui.Insets.xy(11.0, 5.0)
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    })
+    v.button_box(key, label, .Hug, .Fixed(28.0), st, move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+fn chip(mut v: ui.View<Msg>, key: str, label: str, t: Tint) {
+    let st = v.style(ui.Style { bg: .Some(t.bg), radius: 9.0, pad: ui.Insets.xy(8.0, 2.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v => words(mut v, "t", label, 11.0, ui.FACE_MEDIUM, t.ink) }
+}
+
+/// A square button with a symbol. `label` is what a screen reader says.
+fn icon_button(mut v: ui.View<Msg>, k: Look, key: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(if on { k.picked } else { ui.Color.clear() }), hover_bg: .Some(k.picked), pressed_bg: .Some(k.line), radius: 7.0 })
+        v.button_box("b", "", .Fill, .Fill, st, move msg)
+        v.describe_label(label)
+        v.row("i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.system_symbol("s", symbol, 16.0, 13.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: if on { k.accent } else { k.muted } })
+        }
+    }
+}
+
+/// The round button that sends a message, or stops the answer. Without `msg` it cannot be pressed.
+fn round_button(mut v: ui.View<Msg>, k: Look, key: str, symbol: str, label: str, move msg: Option<Msg>) {
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        let on = msg.is_some()
+        let bg = if on { k.accent } else { k.line }
+        if msg is .Some(m) {
+            let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, k.text, 0.10)), pressed_bg: .Some(ui.Color.over_srgb(bg, k.text, 0.18)), radius: 14.0 })
+            v.button_box("b", "", .Fill, .Fill, st, move m)
+            v.describe_label(label)
+        } else {
+            let st = v.style(ui.Style { bg: .Some(bg), radius: 14.0 })
+            v.rect("b", ui.Box { w: .Fill, h: .Fill, style: st })
+            v.describe_label(label)
+            v.describe(ui.DISABLED, "")
+        }
+        v.row("i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.system_symbol("s", symbol, 16.0, 13.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: if on { k.on_accent } else { k.muted } })
+        }
+    }
+}
+
+/// A round box that says whether something is done.
+fn check(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(k.picked), radius: 7.0 })
+        v.button_box("b", "", .Fill, .Fill, st, move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        v.row("i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            let ring = v.style(ui.Style { bg: .Some(if on { k.good } else { k.bg }), radius: 8.0, border_w: 1.5, border: .Some(if on { k.good } else { k.muted }) })
+            v.row("ring", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+                if on { v.system_symbol("s", "checkmark", 10.0, 8.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.bg }) }
+            }
+        }
+    }
+}
+
+/// A sliding switch, in the app's own colors.
+fn toggle(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(40.0), h: .Fixed(24.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(if on { k.accent } else { k.muted.with_alpha(0.55) }), radius: 12.0 })
+        v.button_box("b", "", .Fill, .Fill, st, move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        v.row("i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+            v.decorative()
+            let knob = v.style(ui.Style { bg: .Some(if on { k.on_accent } else { rgb(0xffffff) }), radius: 9.0 })
+            v.rect("knob", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: knob })
+        }
+    }
+}
+
+fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color), radius: 3.0 })
+    v.rect(key, ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: st })
+    v.decorative()
+}
+
+fn rule(mut v: ui.View<Msg>, k: Look, key: str) {
+    let st = v.style(ui.Style { bg: .Some(k.line) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st })
+    v.decorative()
+}

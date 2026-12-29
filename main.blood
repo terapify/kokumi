@@ -1,0 +1,14 @@
+namespace kokumi
+
+/// Without arguments, or with `open REPO FILE`, shows the window. Anything else is a command.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Native } {
+        let args = std.os.args()
+        if args.is_empty() || args[0].starts_with("-psn") { return run_window(Target {}, .Edit) }
+        if args[0] == "open" && args.len() > 2 {
+            let tab: Tab = if args.contains("--diff") { .Diff } else { .Edit }
+            return run_window(Target { root: args[1].clone(), path: args[2].clone() }, tab)
+        }
+        cli(args)
+    }
+}

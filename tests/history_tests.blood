@@ -1,0 +1,199 @@
+/// Findings as a list, saving straight from the audit, the settings file and the history.
+namespace kokumi
+
+fn two(titles: Vec<str>) -> Vec<Finding> {
+    [Finding { severity: if i == 0 { "high" } else { "low" }, title: titles[i].clone(), detail: "d", edits: [Swap { before: "", after: "línea de ${titles[i]}" }] } for i in 0..titles.len()]
+}
+
+test "findings keep their mark across answers, and using a proposal marks what it solved" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.snap.repos[0].docs[0].text = "a\nb\nc\nd\ne\nf\ng\nh\n"
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "línea de A\na\nb\nc\nd\ne\nf\ng\nh\nlínea de B\n", findings: two(["A", "B"]) }))
+    assert s.chats[0].turns[0].fresh.is_empty()
+    s.on(.Check { ix: 0 })
+    s.on(.Ask { text: "otra" })
+    s.on(.Send)
+    say(mut s, here, answer_line(Audit { summary: "y", proposed: "línea de A\na\nb\nc\nd\ne\nf\ng\nh\nlínea de B\n", findings: two(["B", "C", "A"]) }))
+    assert s.chats[0].turns[1].done == [2] && s.chats[0].turns[1].fresh == [1]
+    s.on(.Check { ix: 2 })
+    assert s.chats[0].turns[1].done.is_empty()
+    // Leaves out the change of A, so only B is solved.
+    s.on(.Keep { block: 0 })
+    s.on(.UseProposal)
+    assert s.chats[0].turns[1].done == [0]
+    s.on(.UndoProposal)
+    assert s.chats[0].turns[1].done.is_empty() && s.chats[0].off == [0] && s.chats[0].used.is_none()
+}
+
+test "using and saving goes straight to the save or the pull request, and says where it ended" {
+    let s = loaded()
+    let global = at("", "claude/CLAUDE.md")
+    s.on(.Go { at: global.clone() })
+    s.on(.RunAudit)
+    say(mut s, global, answer_line(Audit { summary: "x", proposed: "mejor\n" }))
+    s.chats[0].session = 7
+    s.notes.clear()
+    s.on(.UseAndSave)
+    assert s.jobs.len() == 1 && s.saving && s.tab is .Audit && s.drafts[0].from == 7
+    s.refresh_rows()
+    assert !s.rows.is_empty()
+    let job = s.jobs.pop()?
+    s.finish(job.work, true, std.json.encode(Said { message: "Guardado y en GitHub.", commit: "abc", url: "https://github.com/a/b/commit/abc" }), "")
+    assert s.drafts[0].from == 0
+    let linked: u64 = 0
+    for n in s.notes { if n is .Link { session: 7, link: Link { kind: "commit", commit: "abc", .. } } { linked += 1 } }
+    assert linked == 1
+
+    let web = at("/web", "CLAUDE.md")
+    s.on(.Go { at: web.clone() })
+    s.on(.RunAudit)
+    say(mut s, web, answer_line(Audit { summary: "x", proposed: "dos\n" }))
+    s.chats[1].session = 8
+    s.jobs.clear()
+    s.on(.UseAndSave)
+    assert s.dialog is .Publish && s.jobs.len() == 1
+    s.jobs.clear()
+    s.on(.Publish)
+    s.notes.clear()
+    let pub_job = s.jobs.pop()?
+    s.finish(pub_job.work, true, std.json.encode(Published { commit: "def", branch: "kokumi/x", url: "https://github.com/acme/web/pull/3" }), "")
+    assert s.notes.len() == 1 && s.notes[0] is .Link { session: 8, link: Link { kind: "pr", state: "OPEN", .. } }
+}
+
+test "the settings change one thing at a time and leave the rest of the file alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let file = "${t.support}/config.json"
+        // The first change on a Mac without a file does not freeze the folders Kokumi found on its own.
+        let c = tweak_config(t, .Fetch { on: false })?
+        assert !c.fetch && c.roots == ["${t.home}/Developer"] && raw_config(t)?.roots.is_empty()
+        let _ = l.sh("mkdir -p otros; printf '{\"roots\":[\"~/Developer/\"],\"globals\":\"~/g\",\"hidden\":[\"~/Developer/app\"],\"fetch\":true}' > support/config.json", t.home)?
+        let c = tweak_config(t, .AddRoot { path: "${t.home}/otros" })?
+        assert c.roots == ["${t.home}/Developer", "${t.home}/otros"] && c.globals == "${t.home}/g" && c.hidden == ["${t.home}/Developer/app"]
+        assert read_file(file).unwrap_or("").contains("~/otros") && read_file(file).unwrap_or("").contains("~/g")
+        let _ = tweak_config(t, .DropRoot { path: "${t.home}/Developer" })?
+        assert (try tweak_config(t, .DropRoot { path: "${t.home}/otros" })).is_err() && read_config(t)?.roots == ["${t.home}/otros"]
+        assert tweak_config(t, .Hide { path: "${t.home}/Developer/app", on: false })?.hidden.is_empty()
+        assert tweak_config(t, .Hide { path: "/x/y", on: true })?.hidden == ["/x/y"]
+        assert (try tweak_config(t, .AddRoot { path: "/no/existe" })).is_err()
+        // A file that cannot be understood is never written over.
+        let _ = l.sh("printf '{\"roots\": [' > support/config.json", t.home)?
+        assert (try tweak_config(t, .Fetch { on: true })).is_err() && read_file(file) == .Some("{\"roots\": [")
+    }
+}
+
+test "an audit is written down, opened again, linked, archived and deleted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support", l.t.home)?
+        let s = loaded()
+        let here = at("/web", "CLAUDE.md")
+        let long = "una regla secreta con ñ\n".repeat(6000)
+        s.on(.Go { at: here.clone() })
+        s.on(.RunAudit)
+        take_notes(l.t, mut s, false)
+        assert s.past.is_empty()
+        say(mut s, here, answer_line(Audit { summary: "resumen 'uno'", proposed: long, findings: two(["A", "B"]) }))
+        take_notes(l.t, mut s, false)
+        assert s.past.len() == 1 && s.chats[0].session == s.past[0].id && s.past[0].findings == 2 && s.past[0].high == 1 && !s.past[0].used
+        assert s.past[0].when.contains(" 20") && s.toast.is_none()
+        assert s.past[0].ask.is_empty()
+        s.on(.Check { ix: 1 })
+        s.on(.UseProposal)
+        let id = s.past[0].id
+        assert s.drafts[0].from == id
+        s.notes.push(.Link { session: id, link: Link { kind: "pr", url: "https://github.com/acme/web/pull/3", commit: "def", state: "OPEN" } })
+        s.notes.push(.Pull { url: "https://github.com/acme/web/pull/3", state: "MERGED" })
+        take_notes(l.t, mut s, false)
+        assert s.past.len() == 1 && s.past[0].used && s.past[0].before == 1 && s.past[0].after == 6000 && s.past[0].done == 1
+        assert s.past[0].links.len() == 1 && s.past[0].links[0].state == "MERGED"
+
+        // Another audit of the same file is another session, and the first one can come back.
+        s.on(.RunAudit)
+        assert s.wires.len() > 1 && s.chats.len() == 1 && s.chats[0].session == 0
+        s.on(.OpenSession { id })
+        take_notes(l.t, mut s, false)
+        assert s.chats[0].busy && s.toast.is_some()
+        say(mut s, here, answer_line(Audit { summary: "dos", proposed: "" }))
+        s.on(.OpenHistory { of: .Some(here.clone()) })
+        s.on(.OpenSession { id })
+        take_notes(l.t, mut s, false)
+        assert s.past.len() == 2 && s.past[1].id == id && s.listed().len() == 2
+        assert s.page is .File && s.tab is .Audit && s.chats.len() == 1 && s.chats[0].session == id && s.chats[0].turns[0].done == [1]
+        s.refresh_rows()
+        assert !s.rows.is_empty()
+        // Going on with it tells a new process what was said, because the old one is gone.
+        s.wires.clear()
+        s.on(.Ask { text: "sigue" })
+        s.on(.Send)
+        assert sent(mut s).1.contains("resumen 'uno'")
+        s.on(.AskForget { id })
+        s.on(.Forget)
+        assert s.toast.is_some() && s.notes.is_empty()
+        s.on(.StopAudit)
+
+        s.on(.Shelve { id, on: true })
+        take_notes(l.t, mut s, false)
+        assert s.listed().len() == 1
+        s.on(.ShowArchived { on: true })
+        assert s.listed().len() == 1 && s.listed()[0].id == id
+        s.on(.AskForget { id })
+        s.on(.Forget)
+        take_notes(l.t, mut s, false)
+        assert s.past.len() == 1 && s.chats.is_empty() && s.drafts[0].from == 0
+        assert l.sh("sqlite3 support/history.db 'pragma integrity_check; select count(*) from links;'; grep -c \"resumen 'uno'\" support/history.db || true", l.t.home)? == "ok\n0\n0"
+
+        // Another copy of the state, as after opening the app again.
+        let again = State {}
+        take_notes(l.t, mut again, true)
+        assert again.past.len() == 1 && again.past[0].summary == "dos"
+        // One from an earlier Kokumi gets the table it lacks and keeps its sessions.
+        let _ = l.sh("sqlite3 support/history.db 'drop table chores; pragma user_version = 1'", l.t.home)?
+        take_notes(l.t, mut again, true)
+        assert again.past.len() == 1 && again.toast.is_none() && again.history_error.is_empty()
+        // A history from a newer Kokumi is left alone.
+        let _ = l.sh("sqlite3 support/history.db 'pragma user_version = 9'", l.t.home)?
+        take_notes(l.t, mut again, true)
+        assert again.toast.is_some()
+    }
+}
+
+test "saving a global tells the commit that keeps it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("printf 'uno\\n' > .claude/CLAUDE.md", l.t.home)?
+        let c = Config { globals: "${l.t.home}/g" }
+        let _ = adopt(l.t, c.globals, false)?
+        let said = save_and_tell(l.t, c, SaveRequest { path: "claude/CLAUDE.md", text: "dos\n", was: "uno\n", global: true })?
+        assert said.commit == l.sh("git -C g rev-parse HEAD", l.t.home)? && said.url.is_empty()
+        let same = save_and_tell(l.t, c, SaveRequest { path: "claude/CLAUDE.md", text: "dos\n", was: "dos\n", global: true })?
+        assert same.commit.is_empty()
+    }
+}
+
+test "drafts from an older Kokumi still open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support; printf '{\"drafts\":[{\"at\":{\"root\":\"/web\",\"path\":\"CLAUDE.md\"},\"oid\":\"x\",\"base\":\"a\",\"text\":\"b\"}],\"pulls\":[]}' > support/drafts.json", l.t.home)?
+        let s = State {}
+        load_kept(l.t, mut s)
+        assert s.toast.is_none() && s.drafts.len() == 1 && s.panes == Panes {}
+        s.on(.ToggleSide)
+        save_kept(l.t, s)?
+        let again = State {}
+        load_kept(l.t, mut again)
+        assert again.panes.hidden && again.drafts[0].from == 0
+    }
+}

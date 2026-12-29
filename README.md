@@ -1,0 +1,154 @@
+# Kokumi
+
+App nativa de macOS para revisar, editar y publicar los `CLAUDE.md` y `AGENTS.md` de todos tus repos, y los globales que Claude y Codex leen en cada sesión.
+
+![Resumen de Kokumi: los archivos globales y los de cada repo, qué agente lee cada uno y avisos de lo que conviene revisar](docs/resumen.png)
+
+El kokumi es el sabor que casi no se nota solo, pero le da cuerpo a los demás.
+
+## Qué hace
+
+- **Muestra lo que de verdad leen tus agentes.** Parte de la rama principal de cada repo (`origin/main`, `master` o `prod`), no de cada copia en disco. Dice si cada archivo lo lee Claude o Codex, y avisa si los dos leen cosas distintas, si un archivo es muy largo o si tu disco tiene otra versión.
+- **Edita y publica por PR.** Escribes, revisas el diff y creas el PR sin tocar tu carpeta de trabajo, tu rama ni tu índice. Publicar directo solo aparece si la rama no está protegida.
+- **Versiona los globales.** Mueve `~/.claude/CLAUDE.md` y `~/.codex/AGENTS.md` a un repo en tu Mac, que puede tener su copia privada en GitHub, y deja enlaces en su lugar. Si un programa rompe un enlace, lo detecta y te ofrece repararlo.
+- **Audita con Claude.** Sigue una guía en Markdown que puedes editar y propone un texto nuevo como diff. Ves en vivo qué revisa y qué escribe, y le pides ajustes en el mismo chat. Propone; tú guardas.
+- **Cambia muchos archivos a la vez.** Dices qué quieres, Claude te dice qué archivos tocaría y, cuando apruebas la lista, prepara cada uno en su propio chat. Crea un PR por repo.
+
+## Instalar
+
+Necesitas macOS 15 o posterior, `git`, las herramientas de Xcode y [Blood](https://blood-lang.org) 0.0.26. Son opcionales:
+
+- `gh`: sin él, Kokumi sube la rama y abre GitHub en el navegador.
+- `claude`: sin él, no hay chats, auditorías ni cambios en lote.
+
+```sh
+macos/build-app.sh      # crea build/Kokumi.app
+```
+
+La firma por defecto solo sirve en tu Mac. La primera vez, macOS puede pedir permiso para leer Documentos o el Escritorio si tienes repos ahí, y con esa firma lo vuelve a pedir cada vez que recompilas. Para firmar con tu certificado: `KOKUMI_SIGN="Apple Development: …" macos/build-app.sh`.
+
+## Cómo se usa
+
+### Editar y publicar
+
+1. Elige un archivo y escribe en **Editar**. Lo que escribes queda como borrador hasta que lo guardas o lo descartas.
+2. Revisa los cambios en **Diff**.
+3. **Crear PR…** te pide título y descripción. Si la rama no está protegida, ahí mismo puedes publicar directo. En los globales y en los repos sin remoto el botón es **Guardar**.
+
+Si tu disco tiene cambios que no están en la rama principal, Kokumi te ofrece pasarlos al borrador. Si un repo solo tiene `CLAUDE.md`, **Compartir con Codex** en el resumen prepara un `AGENTS.md` con ese texto y deja que `CLAUDE.md` lo importe.
+
+### Chat y auditorías
+
+![Un chat: se pide un cambio, Claude revisa el repo y propone el texto como diff](docs/conversacion.gif)
+
+En la pestaña **Chat** de cada archivo pides un cambio o preguntas algo, y Claude contesta con el texto propuesto al lado. **Auditar** le pide revisar el archivo completo con tu **Guía de auditoría**, que se edita desde la barra lateral.
+
+1. Pide algo o haz clic en **Auditar**. Puedes detener a Claude en cualquier momento.
+2. Revisa la respuesta. A la izquierda están los motivos, que en un chat se llaman notas y en una auditoría, hallazgos; a la derecha, los cambios. Cada motivo se abre con un clic, dice qué cambio le toca y se puede marcar como atendido. Si ninguno explica un cambio, Kokumi lo señala.
+3. Omite los cambios que no quieras. Si pides otro ajuste, Claude parte del texto que elegiste.
+4. **Usar** (⌘↩) pasa lo elegido a tu borrador y te lleva a **Diff** para revisarlo y guardarlo. Se puede deshacer. **Usar y crear PR…** abre el PR en el mismo paso; en los globales y en los repos sin remoto el botón es **Usar y guardar**.
+
+Al usar una propuesta, las notas o hallazgos que resuelve quedan marcados. La marca se conserva en la siguiente respuesta si vuelven con el mismo título, y los que aparecen por primera vez dicen "Nuevo". Si cambias el archivo después de preguntar, Kokumi te avisa antes de reemplazar lo que escribiste.
+
+**Varios chats.** Haz clic en el nombre del chat, arriba, para ver los de ese archivo y seguir con cualquiera. **+** empieza uno nuevo; el anterior queda en la lista. Puedes cambiar de archivo mientras Claude trabaja: la barra lateral muestra un indicador que gira donde sigue trabajando y un globo donde ya contestó, o no pudo, y no lo has visto.
+
+**Modelo y esfuerzo.** Se eligen abajo de donde escribes y valen para todos los chats y los cambios en lote, desde el siguiente mensaje. **Predeterminado** es el modelo que Claude Code trae de fábrica: Kokumi lo corre sin leer tu `settings.json`, salvo con **Acceso completo**, que sí usa tu configuración. Cambiar de modelo abre otro proceso, así que se corta lo que Claude haya dejado corriendo.
+
+### Los globales
+
+![Los globales pasan a un repo privado: el aviso muestra cada paso y al final ofrece abrirlo en GitHub](docs/globales.gif)
+
+**Guardarlos en un repo…** aparece en el resumen y al abrir un global. Copia tus dos archivos, los mueve a un repo en tu Mac, deja un enlace en el lugar de cada uno y, si quieres, crea el repo privado en GitHub. Tus agentes los siguen leyendo igual, y cada cambio queda en git. La guía de auditoría se guarda en el mismo repo.
+
+En el chat de un global, Claude también puede leer tu otro global y los repos que ves en Kokumi. Si necesitas que haga más, está el [acceso completo](#acceso-completo).
+
+### Cambios en lote
+
+![Un cambio en lote listo: tres archivos preparados y un botón para crear los tres PR](docs/lote.png)
+
+Para una regla nueva en varios repos, mover lo repetido al global o quitar algo que ya no se usa:
+
+1. En **Cambios en lote**, di qué quieres cambiar. Claude lee todos tus `CLAUDE.md` y `AGENTS.md` y propone qué archivos tocar y qué hacer en cada uno. Puedes discutir la lista en el chat y desmarcar archivos.
+2. **Preparar** abre un chat por archivo, tres a la vez. Todos cuentan contra los límites de tu plan.
+3. Revisa cada cambio en la lista, o abre su chat para pedir ajustes. Los que no has abierto dicen "Sin revisar".
+4. El botón de arriba dice cuántos PR va a crear: uno por repo, uno tras otro. Los globales y los repos sin remoto se guardan sin PR. Si uno falla, los demás siguen y el motivo queda en la lista.
+
+Si abres otra auditoría en un archivo de la lista, ese archivo queda fuera del lote: lo publicas desde su pantalla o lo preparas otra vez.
+
+Al cerrar Kokumi se detiene lo que estaba corriendo. El historial conserva la lista, los chats y qué archivos ya se publicaron o guardaron, pero los que estaban listos y sin publicar hay que prepararlos otra vez desde la lista.
+
+### Historial
+
+Kokumi guarda cada chat y cada auditoría: lo que hablaron, las notas o hallazgos, la propuesta y, si existe, el PR o el commit que salió de ahí. Desde **Historial** los abres para seguir, los archivas o los eliminas. Para ver solo los de un archivo, abre la lista de su pestaña **Chat** y elige **Ver el historial de este archivo**: ahí también está la gráfica de cuántos hallazgos tuvo cada auditoría.
+
+Al reabrir un chat o una auditoría empieza otro proceso de Claude, que recibe tus preguntas, sus resúmenes y los títulos de las notas o hallazgos, no la sesión completa. Pasa lo mismo si sigues después de 10 minutos sin usarlo.
+
+## Seguridad y privacidad
+
+- **Tu sesión y tu plan.** Kokumi corre el programa oficial `claude -p` con tu propia sesión, y todo cuenta contra los límites de tu plan. No lee ni guarda credenciales.
+- **Qué se envía.** El texto del archivo y lo que Claude lea se envían a Claude.
+- **Qué puede hacer Claude.** Salvo con **Acceso completo**, solo leer, sin hooks y sin MCP: dentro del repo, o en tus repos y tus globales si el chat es de un global o de un lote.
+- **Secretos.** No abre archivos cuyo nombre indica secretos (`.env`, llaves, `*secret*`, `*credential*` y otros), pero ninguna lista de nombres es completa: si un secreto está en un archivo común, podría leerlo.
+- **Qué queda guardado.** El historial vive solo en tu Mac, sin cifrar, y eliminar un chat o una auditoría lo borra del archivo. Claude Code no guarda copia de estas sesiones. Cada archivo tiene su proceso, que se cierra tras 10 minutos sin uso o al salir.
+- **Al publicar.** Kokumi arma el commit con los comandos internos de git y sube solo ese commit. Si el archivo cambió en GitHub mientras editabas, se detiene; también si `origin` lee de un repo y sube a otro. Respeta los hooks `pre-push` y la protección de ramas, aunque seas admin.
+- **Tus globales.** Antes de reemplazar algo, lo copia a `backups/`. Solo mueve esos dos archivos; credenciales, historial y ajustes no se tocan.
+
+### Acceso completo
+
+Un archivo global no es de un proyecto, así que en su chat Claude puede leer tu otro global y los repos que ves en Kokumi, sin archivos de secretos. No puede abrir el resto de `~/.claude` ni de `~/.codex`, donde están las transcripciones de tus sesiones.
+
+Si necesitas más, activa **Acceso completo** abajo de donde escribes. En ese chat Claude corre como en tu terminal: ejecuta comandos, usa internet y tus MCP, puede leer secretos y escribe en disco **sin preguntarte**. La respuesta lista lo que ejecutó y escribió. Siempre empieza apagado, también al reabrir un chat, y **Detener** o apagarlo termina los comandos que dejó corriendo.
+
+No existe en los chats de un repo: ahí, lo que alguien escribió en sus archivos podría pedirle a Claude que ejecute algo.
+
+## Límites de esta versión
+
+- Solo `CLAUDE.md` y `AGENTS.md`.
+- El Markdown se ve como texto, sin vista previa.
+- Un repo sin remoto se guarda solo en disco.
+- Los chats, las auditorías y los cambios en lote solo usan Claude.
+- Si una propuesta es tan larga que no cabe en pantalla (1200 líneas de diff), los cambios que no se ven no se aplican.
+- Si borras a mano un archivo dentro del repo de globales, Kokumi no ofrece restaurarlo: recupéralo con `git restore`.
+
+## Configurar
+
+Todo se cambia en **Ajustes** (⌘, o el engrane), salvo el modelo y el esfuerzo, que se eligen abajo de donde escribes. Se guarda en `~/Library/Application Support/Kokumi/config.json`, que también puedes editar a mano:
+
+| Clave | Qué es |
+|---|---|
+| `roots` | Carpetas donde buscar repos, hasta tres niveles; también puede ser la carpeta de un repo. Por defecto, las que existan entre `Developer`, `Projects`, `Code`, `src` y `Documents`. |
+| `globals` | Carpeta del repo de globales. Por defecto, `~/Developer/agent-globals`. |
+| `hidden` | Repos que no quieres ver. |
+| `fetch` | Si es `true` (así viene), consulta tus remotos al abrir y cada 15 minutos: `git ls-remote` y `git fetch` de la rama principal. Si la rama principal cambió de nombre, actualiza `origin/HEAD` en tu copia. No toca tus ramas ni tus archivos. |
+| `model` | El modelo que contesta: `fable`, `opus`, `sonnet`, `haiku` o el nombre completo de uno. Vacío, el que Claude Code trae de fábrica. |
+| `effort` | Cuánto piensa: `low`, `medium`, `high`, `xhigh` o `max`. Vacío, lo que Claude Code trae de fábrica. |
+| `audit_with_api_key` | Si es `true`, Claude puede usar tu `ANTHROPIC_API_KEY` y el consumo puede cobrarse a esa cuenta. Por defecto Kokumi la quita, para usar tu sesión de Claude Code. Vale para chats, auditorías y cambios en lote. |
+
+En la misma carpeta quedan los borradores y el ancho de las columnas (`drafts.json`), el historial (`history.db`, SQLite) y los respaldos de los globales (`backups/`). Si el historial se daña, Kokumi lo aparta con la fecha en el nombre y empieza otro.
+
+## Atajos
+
+| Teclas | Qué hacen |
+|---|---|
+| ⌘B | Oculta o muestra la barra lateral. |
+| ⌘S | Guarda o crea el PR. |
+| ⌘R | Actualiza. |
+| ⌘, | Abre los ajustes. |
+| ↩ y ⇧↩ | En el chat, envía o agrega una línea. |
+| ⌘↩ | Usa la propuesta. |
+| ↑ y ↓ | Recorren las notas o los hallazgos. |
+
+Las columnas cambian de ancho si arrastras su borde.
+
+## Línea de comandos
+
+El programa de la app, `build/Kokumi.app/Contents/MacOS/kokumi`, también responde en JSON: `kokumi scan`, `kokumi repo RUTA`, `kokumi protection DUEÑO/REPO RAMA`. `kokumi open RUTA ARCHIVO [--diff]` abre la ventana en un archivo.
+
+## Desarrollar
+
+```sh
+blood check && blood test && blood lint
+blood build --dev && ./kokumi
+```
+
+`KOKUMI_HOME` cambia el home que usa la app; las pruebas lo usan para no tocar tus archivos. El editor de texto es un `NSTextView` (`native/editor.m`) porque Blood 0.0.26 todavía no edita texto de varias líneas. Blood es pre-alfa: fija la versión.

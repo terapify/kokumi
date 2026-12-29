@@ -1,0 +1,521 @@
+/// A conversation with Claude Code about one instruction file: what the person asks, what Claude
+/// looks at and proposes, and which changes the person wants. Plain state only: the process that
+/// answers lives in `window.blood`.
+namespace kokumi
+
+/// The end of a turn the person cut short, which is not a failure.
+pub const STOPPED: str = "La detuviste."
+
+/// One question and its answer.
+@derive(std.Json)
+pub struct Turn {
+    /// What the person wrote, or "" for the first audit.
+    pub ask: str = ""
+    /// The files and searches Claude went through.
+    pub looked: Vec<str> = []
+    pub said: str = ""
+    /// The JSON of the answer, as far as Claude has written it.
+    pub raw: str = ""
+    pub audit: Option<Audit> = .None
+    /// Why there is no answer, or "".
+    pub error: str = ""
+    /// The findings the person has dealt with, by number, and the ones the answer before did not have.
+    pub done: Vec<u64> = []
+    pub fresh: Vec<u64> = []
+    /// What Claude did besides reading, in a conversation with full access.
+    pub did: Vec<str> = []
+    /// The files of a change to many, and the title of its pull requests.
+    pub plan: Vec<Step> = []
+    pub title: str = ""
+}
+
+/// What using a proposal replaced: the text of the file, the session it came from, and the review
+/// as it was. `marked` are the findings that using it marked as done.
+pub struct Undo { pub text: str, pub from: i64, pub base: str, pub proposed: str, pub off: Vec<u64>, pub marked: Vec<u64>, pub used: Option<Swap> }
+
+pub struct Chat {
+    pub at: Target
+    /// Its number in the history, or 0 before the first answer.
+    pub session: i64 = 0
+    pub busy: bool = false
+    pub turns: Vec<Turn> = []
+    /// How long the file was when the conversation started.
+    pub before: u64 = 0
+    /// The text of the file when the last question was sent. The proposal is a change to this text.
+    pub base: str = ""
+    /// The text Claude believes the file has now.
+    pub known: str = ""
+    /// The last complete proposal the person has not used yet.
+    pub proposed: Option<str> = .None
+    /// The changes of the proposal the person does not want, by number.
+    pub off: Vec<u64> = []
+    /// The last proposal the person used: the text it replaced, and the one it left.
+    pub used: Option<Swap> = .None
+    /// The finding on screen, which is also the one that is open.
+    pub picked: Option<u64> = .None
+    /// Every finding is open.
+    pub wide: bool = false
+    /// The earlier answers whose findings are listed.
+    pub listed: Vec<u64> = []
+    /// Which of its changes the person is looking at.
+    pub step: u64 = 0
+    /// What the person is typing.
+    pub ask: str = ""
+    /// It applies one change instead of auditing the file.
+    pub task: bool = false
+    /// It started with what the person asked for, without an audit.
+    pub talk: bool = false
+    /// Which session of a change to many files this is, or 0.
+    pub run: u64 = 0
+    /// In the conversation that plans one, the files that already went out.
+    pub sent: Vec<Went> = []
+    /// The person gave it full access. Never written down, so an old conversation opens without it.
+    pub full: bool = false
+    /// The model that answers, as Claude Code calls it, once it said so.
+    pub model: str = ""
+    /// What the settings said when the last question went out.
+    pub chosen: str = ""
+    /// How things were before the person used the last proposal.
+    pub undo: Option<Undo> = .None
+    /// It ended an answer that has not been on screen.
+    pub unread: bool = false
+    /// Claude Code is waiting to try again.
+    pub retrying: bool = false
+    /// The JSON arriving now is the answer, not the input of a tool.
+    writing: bool = false
+}
+
+/// What the window must do with the process of a conversation.
+pub enum Wire {
+    /// `line` continues a conversation; `whole` starts it again when its process is gone.
+    Say { at: Target, line: str, whole: str, reach: Reach }
+    /// `same` says that the conversation on screen is still the one of that process.
+    Stop { at: Target, same: bool }
+}
+
+/// The line that `claude --input-format stream-json` reads as one message.
+pub fn message_line(text: str) -> str {
+    let out = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"#
+    out.push(std.json.encode(text))
+    out.push("}]}}\n")
+    out
+}
+
+fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// Takes one line of `--output-format stream-json`. Lines Kokumi does not know are not an error.
+pub fn Chat.hear(mut c: Chat, line: [u8]) {
+    if c.turns.is_empty() { return }
+    let v = try { std.json.Value.parse_bytes(line)? } catch { std.json.Bad { .. } => return }
+    let last = c.turns.len() - 1
+    if !c.busy { c.hear_alone(v); return }
+    match field(v, "type") {
+        "stream_event" => if v.get_view("event") is .Some(e) { c.hear_event(e) }
+        "assistant" => {
+            let .Some(m) = v.get_view("message") else { return }
+            let .Some(content) = m.get_view("content") else { return }
+            for i in 0..content.len() {
+                if content.at_view(i) is .Some(b) {
+                    let (what, acted) = tool_line(b, c.at.root)
+                    if what.is_empty() { continue }
+                    if acted { c.turns[last].did.push(what.clone()) }
+                    c.turns[last].looked.push(what)
+                }
+            }
+        }
+        "system" => match field(v, "subtype") {
+            "api_retry" => c.retrying = true
+            "init" => c.model = field(v, "model")
+            _ => ()
+        }
+        "result" => c.hear_result(v)
+        _ => ()
+    }
+}
+
+fn Chat.hear_event(mut c: Chat, e: std.json.Value) {
+    let last = c.turns.len() - 1
+    c.retrying = false
+    match field(e, "type") {
+        "content_block_start" => {
+            let .Some(b) = e.get_view("content_block") else { return }
+            c.writing = field(b, "name") == "StructuredOutput"
+            if c.writing { c.turns[last].raw = "" }
+            if field(b, "type") == "text" && !c.turns[last].said.is_empty() { c.turns[last].said.push("\n\n") }
+        }
+        "content_block_delta" => {
+            let .Some(d) = e.get_view("delta") else { return }
+            match field(d, "type") {
+                "text_delta" => c.turns[last].said.push(field(d, "text"))
+                "input_json_delta" => if c.writing { c.turns[last].raw.push(field(d, "partial_json")) }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+}
+
+/// `text` with the line endings of `base`, and a last line that ends the same way. Claude cannot see
+/// either, and the difference would show up as changes nobody asked for.
+pub fn ending_like(text: str, base: str) -> str {
+    let out = text.replace("\r\n", "\n")
+    if out.ends_with("\n") != base.ends_with("\n") && !base.is_empty() {
+        if base.ends_with("\n") { out.push("\n") } else { out = out[0..out.len() - 1].clone() }
+    }
+    if base.contains("\r\n") { out.replace("\n", "\r\n") } else { out }
+}
+
+/// With full access Claude goes on by itself when a command it left running ends. What it does stays
+/// in sight, and what it says in the end is one more answer. A question asked meanwhile joins that
+/// turn, and both end with the same line.
+fn Chat.hear_alone(mut c: Chat, v: std.json.Value) {
+    let last = c.turns.len() - 1
+    match field(v, "type") {
+        "assistant" => {
+            let .Some(m) = v.get_view("message") else { return }
+            let .Some(content) = m.get_view("content") else { return }
+            for i in 0..content.len() {
+                if content.at_view(i) is .Some(b) {
+                    let (what, acted) = tool_line(b, c.at.root)
+                    if acted && !what.is_empty() { c.turns[last].did.push(what.clone()); c.turns[last].looked.push(what) }
+                }
+            }
+        }
+        "result" => {
+            if !c.full || v.get_view("structured_output").is_none() { return }
+            let old = c.proposed.clone()
+            let off = c.off.clone()
+            let undo = c.undo.clone()
+            let picked = c.picked
+            c.turns.push(Turn {})
+            c.busy = true
+            c.hear_result(v)
+            if !c.turns[last + 1].error.is_empty() { let _ = c.turns.try_remove(last + 1); return }
+            // Nobody asked for this, so what the person already decided about a proposal stays.
+            if off.is_empty() && undo.is_none() { return }
+            let news = c.proposed != old && c.proposed != .Some(c.base.clone())
+            c.proposed = old
+            c.off = off
+            c.undo = undo
+            c.picked = picked
+            if news { if c.turns[last + 1].audit.clone() is .Some(a) { a.summary.push("\n\n(Traía otra propuesta. Kokumi dejó la que estabas revisando; pídesela otra vez si la quieres.)"); c.turns[last + 1].audit = .Some(a) } }
+        }
+        _ => ()
+    }
+}
+
+/// Only the last line of an answer counts as the answer: what arrived before it is a preview.
+fn Chat.hear_result(mut c: Chat, v: std.json.Value) {
+    let failed = if v.get_view("is_error") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+    if failed {
+        let said = field(v, "result")
+        c.end(if said.is_empty() { "Claude Code terminó con un error." } else { "Claude Code: $said" })
+        return
+    }
+    let found = if v.get_view("structured_output") is .Some(inner) { inner.encode() } else { "" }
+    if c.at.is_lot() {
+        let p = try { std.json.decode<Plan>(found)? } catch { std.json.Bad { .. } => { c.end("Claude Code terminó sin una lista que se pueda leer."); return } }
+        c.end("")
+        let last = c.turns.len() - 1
+        c.turns[last].audit = .Some(Audit { summary: p.summary.clone(), proposed: "" })
+        c.turns[last].plan = p.files.clone()
+        c.turns[last].title = p.title.trim().clone()
+        return
+    }
+    let audit = try { std.json.decode<Audit>(found)? } catch { std.json.Bad { .. } => { c.end("Claude Code terminó sin una propuesta que se pueda leer."); return } }
+    let marks: (Vec<u64>, Vec<u64>) = if c.answer() is .Some(p) { carry_marks(c.turns[p], audit) } else { ([], []) }
+    if !audit.proposed.trim().is_empty() {
+        audit.proposed = ending_like(audit.proposed, c.base)
+        c.proposed = .Some(audit.proposed.clone())
+        c.known = audit.proposed.clone()
+        c.off.clear()
+        c.undo = .None
+    }
+    c.picked = .None
+    c.end("")
+    let last = c.turns.len() - 1
+    c.turns[last].audit = .Some(audit)
+    c.turns[last].done = marks.0
+    c.turns[last].fresh = marks.1
+}
+
+/// Every answer repeats the findings that still hold. This gives the ones the person had already
+/// dealt with, and the ones that were not there before.
+fn carry_marks(before: Turn, now: Audit) -> (Vec<u64>, Vec<u64>) {
+    let done: Vec<u64> = []
+    let fresh: Vec<u64> = []
+    let .Some(old) = before.audit else { return (done, fresh) }
+    if old.findings.is_empty() { return (done, fresh) }
+    for i in 0..now.findings.len() {
+        let f = now.findings[i]
+        let same = old.findings.find_index { o => o.title.trim() == f.title.trim() }
+        if same.is_none() && !f.quote.trim().is_empty() { same = old.findings.find_index { o => o.quote.trim() == f.quote.trim() } }
+        match same {
+            .Some(o) => if before.done.contains(o) { done.push(i) }
+            .None => fresh.push(i)
+        }
+    }
+    (done, fresh)
+}
+
+/// Closes the turn. A turn that failed leaves the earlier proposal alone.
+pub fn Chat.end(mut c: Chat, error: str) {
+    if !c.busy || c.turns.is_empty() { return }
+    c.busy = false
+    c.retrying = false
+    c.writing = false
+    let last = c.turns.len() - 1
+    c.turns[last].raw = ""
+    c.turns[last].error = error.clone()
+}
+
+/// The findings on screen: those of the last answer.
+pub fn Chat.answer(c: Chat) -> Option<u64> {
+    for i in 0..c.turns.len() {
+        let at = c.turns.len() - 1 - i
+        if c.turns[at].audit.is_some() { return .Some(at) }
+    }
+    .None
+}
+
+/// What Claude did with a tool, and whether it was more than reading. "" for what is not worth saying.
+fn tool_line(b: std.json.Value, root: str) -> (str, bool) {
+    if field(b, "type") != "tool_use" { return ("", false) }
+    let .Some(input) = b.get_view("input") else { return ("", false) }
+    let name = field(b, "name")
+    match name {
+        "Read" => ("Leyó ${short_path(field(input, "file_path"), root)}", false)
+        "Glob" => ("Buscó archivos ${field(input, "pattern")}", false)
+        "Grep" => ("Buscó «${field(input, "pattern")}»", false)
+        "WebSearch" => ("Buscó en la web «${field(input, "query")}»", false)
+        "WebFetch" => ("Abrió ${field(input, "url")}", false)
+        "StructuredOutput" | "TodoWrite" | "ToolSearch" => ("", false)
+        "Bash" => ("Ejecutó: ${clip(field(input, "command"), 300)}", true)
+        "Write" => ("Escribió ${field(input, "file_path")}", true)
+        "Edit" | "MultiEdit" => ("Editó ${field(input, "file_path")}", true)
+        _ => {
+            let parts = name.split("__")
+            if parts.len() > 2 && parts[0] == "mcp" { ("Usó ${std.text.join(parts.slice(2, parts.len()), "__")} de ${parts[1]}", true) } else { ("Usó $name", true) }
+        }
+    }
+}
+
+/// The first `most` characters of a text.
+fn clip(s: str, most: u64) -> str {
+    if char_count(s) <= most { return s.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == most { break }
+        std.text.push_char(mut out, std.text.Char(c))
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+/// Inside a repo, the path from its root. Elsewhere, the file and its folder.
+fn short_path(path: str, root: str) -> str {
+    if !root.is_empty() && path.starts_with("$root/") { return path[root.len() + 1..path.len()].clone() }
+    let dir = base_name(dir_name(path))
+    if root.is_empty() && !dir.is_empty() { "$dir/${base_name(path)}" } else { base_name(path) }
+}
+
+// The answer while it is being written
+
+/// Finishes a JSON text that stops anywhere: closes the string, the lists and the objects that are
+/// open, and leaves out a key without a value.
+pub fn close_json(raw: str) -> str {
+    let open: Vec<u8> = []
+    let in_text = false
+    let is_key = false
+    // Whether the next string of the innermost object is a key.
+    let wants_key = false
+    let safe: u64 = 0
+    let safe_open: Vec<u8> = []
+    let i: u64 = 0
+    // Where the last whole character of the open string ends.
+    let whole: u64 = 0
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if in_text {
+            if ch == '\\' {
+                let size: u64 = if i + 1 < raw.len() && raw.byte(i + 1) == 'u' { 6 } else { 2 }
+                // Half of a pair such as 😀 means nothing without the other half.
+                if size == 6 && i + 3 < raw.len() && (raw.byte(i + 2) == 'd' || raw.byte(i + 2) == 'D') && raw.byte(i + 3) >= '8' { size = 12 }
+                if i + size > raw.len() { break }
+                i += size
+                whole = i
+                continue
+            }
+            i += 1
+            whole = i
+            if ch != '"' { continue }
+            in_text = false
+            if !is_key { safe = i; safe_open = open.clone() }
+            continue
+        }
+        i += 1
+        match ch {
+            '"' => { in_text = true; is_key = wants_key; whole = i }
+            ':' => wants_key = false
+            ',' => wants_key = !open.is_empty() && open[open.len() - 1] == '}'
+            '{' => { open.push('}'); wants_key = true; safe = i; safe_open = open.clone() }
+            '[' => { open.push(']'); wants_key = false; safe = i; safe_open = open.clone() }
+            '}' | ']' => { if !open.is_empty() { let _ = open.try_remove(open.len() - 1) }; safe = i; safe_open = open.clone() }
+            _ => ()
+        }
+    }
+    let out = ""
+    if in_text && !is_key {
+        out = raw[0..whole].clone()
+        out.push("\"")
+        safe_open = open.clone()
+    } else { out = raw[0..safe].clone() }
+    for j in 0..safe_open.len() { out.push(if safe_open[safe_open.len() - 1 - j] == '}' { "}" } else { "]" }) }
+    out
+}
+
+/// What can be read of an answer that is still arriving, and whether its text has started.
+pub fn read_partial(raw: str) -> (Audit, bool) {
+    let a = Audit { summary: "", proposed: "" }
+    if raw.is_empty() { return (a, false) }
+    let v = try { std.json.Value.parse(close_json(raw))? } catch { std.json.Bad { .. } => return (a, false) }
+    a.summary = field(v, "summary")
+    a.proposed = field(v, "proposed")
+    if v.get_view("findings") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(f) {
+                let title = field(f, "title")
+                if !title.is_empty() { a.findings.push(Finding { severity: field(f, "severity"), title, detail: field(f, "detail"), quote: field(f, "quote") }) }
+            }
+        }
+    }
+    let started = v.get_view("proposed").is_some()
+    (a, started)
+}
+
+// Changes: the runs of lines that differ, which the person accepts one by one
+
+/// Lines `a_from..a_to` of the old text become lines `b_from..b_to` of the new one, counted from 0.
+@derive(Copy, Eq, Show)
+pub struct Block { pub a_from: u64, pub a_to: u64, pub b_from: u64, pub b_to: u64 }
+
+pub fn blocks_of(edits: Vec<diff.Edit>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let open = false
+    for e in edits {
+        if e.op is .Equal { open = false; continue }
+        if !open { out.push(Block { a_from: e.a_start, a_to: e.a_start, b_from: e.b_start, b_to: e.b_start }) }
+        open = true
+        let last = out.len() - 1
+        out[last].a_to = std.num.max(out[last].a_to, e.a_start + e.a_len)
+        out[last].b_to = std.num.max(out[last].b_to, e.b_start + e.b_len)
+    }
+    out
+}
+
+/// The lines of a text with their line endings, so joining them gives the same bytes back.
+fn whole_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { out.push(text[from..i + 1].clone()); from = i + 1 }
+    }
+    if from < text.len() { out.push(text[from..text.len()].clone()) }
+    out
+}
+
+/// `a` with every change towards `b` except those in `off`.
+pub fn compose(a: str, b: str, off: Vec<u64>) -> str {
+    if off.is_empty() { return b.clone() }
+    let left = whole_lines(a)
+    let right = whole_lines(b)
+    let blocks = blocks_of(diff.diff_lines(a, b))
+    let out = ""
+    let at: u64 = 0
+    for i in 0..blocks.len() {
+        let k = blocks[i]
+        for j in at..k.a_from { out.push(left[j]) }
+        if off.contains(i) { for j in k.a_from..k.a_to { out.push(left[j]) } }
+        else { for j in k.b_from..k.b_to { put_line(mut out, right[j]) } }
+        at = k.a_to
+    }
+    for j in at..left.len() { put_line(mut out, left[j]) }
+    out
+}
+
+/// Adds a line after one that may have been the last of its text, and so has no line ending.
+fn put_line(mut out: str, line: str) {
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push(line)
+}
+
+/// The lines each place where `piece` appears in `text` covers.
+fn spots(text: str, piece: str) -> Vec<(u64, u64)> {
+    let want = piece.trim()
+    if want.is_empty() { return [] }
+    let found = diff.find_all(text, want)
+    if found.is_empty() { found = diff.find_normalized(text, want) }
+    [(count_newlines(text, m.start), count_newlines(text, m.end) + 1) for m in found]
+}
+
+fn count_newlines(text: str, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..to { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// The changes each finding explains, found by looking for its words in both texts. The model is
+/// never asked for a line number: it copies text well and counts badly.
+pub fn links_of(findings: Vec<Finding>, a: str, b: str, blocks: Vec<Block>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for f in findings {
+        let old = spots(a, f.quote)
+        let new: Vec<(u64, u64)> = []
+        for e in f.edits {
+            for p in spots(a, e.before) { old.push(p) }
+            for p in spots(b, e.after) { new.push(p) }
+        }
+        let hit: Vec<u64> = []
+        for i in 0..blocks.len() {
+            let k = blocks[i]
+            let touched = false
+            for p in old { if p.0 < k.a_to && k.a_from < p.1 { touched = true } }
+            for p in new { if p.0 < k.b_to && k.b_from < p.1 { touched = true } }
+            if touched { hit.push(i) }
+        }
+        out.push(hit)
+    }
+    out
+}
+
+/// How many of the changes have a heading in `rows`. A very long review is cut, always at the end.
+pub fn headings(rows: Vec<Row>) -> u64 {
+    let n: u64 = 0
+    for r in rows { if r.kind is .Head { n += 1 } }
+    n
+}
+
+/// The proposal with a heading before each change, for the review.
+pub fn review_rows(a: str, b: str) -> (Vec<Row>, Vec<Block>) {
+    let edits = diff.diff_lines(a, b)
+    let blocks = blocks_of(edits)
+    (rows_from(edits, a, b, blocks), blocks)
+}
+
+/// The diff against a text that is still arriving. Its last line may be half written, and what comes
+/// after it has not been removed: it has not been written yet.
+pub fn live_rows(a: str, partial: str) -> Vec<Row> {
+    let end: u64 = 0
+    for i in 0..partial.len() { if partial.byte(i) == '\n' { end = i + 1 } }
+    if end == 0 { return [] }
+    let edits = diff.diff_lines(a, partial[0..end])
+    let kept = edits.len()
+    while kept > 0 && !(edits[kept - 1].op is .Equal) { kept -= 1 }
+    let out: Vec<diff.Edit> = []
+    for i in 0..edits.len() { if i < kept || edits[i].op is .Insert { out.push(edits[i].clone()) } }
+    rows_from(out, a, partial[0..end], [])
+}

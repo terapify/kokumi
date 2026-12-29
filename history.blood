@@ -1,0 +1,243 @@
+/// The audits this app ran, in a SQLite file: what was asked, what Claude answered, what the person
+/// did with it, and the commit or pull request that came out. Only `window.blood` calls this.
+namespace kokumi
+
+/// Something that came out of an audit: a `pr`, a `commit`, a `branch` still without a pull
+/// request, or a file `saved` on this Mac.
+@derive(std.Json, Eq)
+pub struct Link {
+    pub kind: str
+    pub url: str = ""
+    pub commit: str = ""
+    /// What GitHub last said about a pull request: `OPEN`, `MERGED` or `CLOSED`.
+    pub state: str = ""
+}
+
+/// One line of the history.
+@derive(Eq)
+pub struct Session {
+    pub id: i64
+    pub at: Target
+    pub when: str = ""
+    pub archived: bool = false
+    pub summary: str = ""
+    pub turns: u64 = 0
+    /// What the first answer found, which is how the file was.
+    pub findings: u64 = 0
+    pub high: u64 = 0
+    /// How many findings of the last answer are marked as done, and out of how many.
+    pub done: u64 = 0
+    pub last: u64 = 0
+    /// The length of the file before, and after using a proposal. The same number when none was used.
+    pub before: u64 = 0
+    pub after: u64 = 0
+    pub used: bool = false
+    /// It applied an assignment of a change to many files, so it was not an audit.
+    pub task: bool = false
+    /// It started with what the person asked for, without an audit.
+    pub talk: bool = false
+    /// The first thing the person wrote, or "" for an audit.
+    pub ask: str = ""
+    pub links: Vec<Link> = []
+}
+
+/// Everything needed to go on with a conversation later.
+@derive(std.Json)
+pub struct Told {
+    pub turns: Vec<Turn> = []
+    pub base: str = ""
+    pub proposed: Option<str> = .None
+    pub off: Vec<u64> = []
+    pub used: Option<Swap> = .None
+    pub before: u64 = 0
+    pub task: bool = false
+    pub talk: bool = false
+    pub sent: Vec<Went> = []
+}
+
+/// What the window must do with the history.
+pub enum Note {
+    /// Writes down the conversation about a file as it is now.
+    Keep { at: Target }
+    /// The same for one that is no longer open.
+    Write { chat: Chat }
+    Link { session: i64, link: Link }
+    /// What GitHub says now about a pull request.
+    Pull { url: str, state: str }
+    Shelve { id: i64, on: bool }
+    Forget { id: i64 }
+    Open { id: i64 }
+}
+
+pub fn history_path(t: Tools) -> str { "${t.support}/history.db" }
+
+/// Goes up with every change to the tables, so a file from an earlier Kokumi gets what it lacks.
+priv const VERSION: i64 = 2
+
+pub fn open_history(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    try { prepare_tables(mut db)? } catch { e => { db.close(); fail e } }
+    db
+}
+
+fn prepare_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // This runs between two frames. The window keeps what could not be written and tries again.
+    db.set_busy_timeout(std.time.millis(100))
+    let found = db.query("PRAGMA user_version")?
+    let version = int_at(found, 0, 0)
+    if version == VERSION { return }
+    // Written by a newer Kokumi: reading it could lose what this one does not know.
+    if version > VERSION { fail .Unsupported }
+    db.transaction { mut d =>
+        let _ = d.exec("CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL, path TEXT NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0, summary TEXT NOT NULL, turns INTEGER NOT NULL, findings INTEGER NOT NULL, high INTEGER NOT NULL, done INTEGER NOT NULL, last INTEGER NOT NULL, lines_before INTEGER NOT NULL, lines_after INTEGER NOT NULL, used INTEGER NOT NULL, told TEXT NOT NULL)")?
+        let _ = d.exec("CREATE TABLE IF NOT EXISTS links(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, kind TEXT NOT NULL, url TEXT NOT NULL, commit_id TEXT NOT NULL, state TEXT NOT NULL, made INTEGER NOT NULL)")?
+        let _ = d.exec("CREATE TABLE IF NOT EXISTS chores(name TEXT NOT NULL)")?
+        let _ = d.exec("CREATE INDEX IF NOT EXISTS links_session ON links(session)")?
+        let _ = d.exec("PRAGMA user_version = 2")?
+    }?
+}
+
+fn int_at(r: bsqlite.RowSet, row: u64, col: u64) -> i64 { if r.cell(row, col) is .Some(c) { c.as_i64() ?? 0 } else { 0 } }
+fn text_at_cell(r: bsqlite.RowSet, row: u64, col: u64) -> str { if r.cell(row, col) is .Some(c) { c.as_str() ?? "" } else { "" } }
+fn count_at(r: bsqlite.RowSet, row: u64, col: u64) -> u64 { let n = int_at(r, row, col); if n > 0 { n.to_u64() } else { 0 } }
+fn sql_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+fn sql_count(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+
+/// Writes a conversation down, over what it said before, and returns its number.
+pub fn keep_session(mut db: bsqlite.Database, c: Chat, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let first = Audit { summary: "", proposed: "" }
+    let last = first.clone()
+    let done: u64 = 0
+    let seen = false
+    // A question still without its answer would come back as one that nobody is answering.
+    let turns = c.turns.clone()
+    if c.busy { let _ = turns.try_remove(turns.len() - 1) }
+    for t in turns {
+        let .Some(a) = t.audit else { continue }
+        if !seen { first = a.clone() }
+        seen = true
+        last = a.clone()
+        done = t.done.len()
+    }
+    // A change to many files has no findings: what counts is how many files it had in the end.
+    let found = first.findings.len()
+    if c.at.is_lot() { if c.answer() is .Some(j) { found = c.turns[j].plan.len() } }
+    let told = std.json.encode(Told { turns: turns.clone(), base: c.base.clone(), proposed: c.proposed.clone(), off: c.off.clone(), used: c.used.clone(), before: c.before, task: c.task, talk: c.talk, sent: c.sent.clone() })
+    let after = if c.used is .Some(u) { line_count(u.after) } else { c.before }
+    let vals: Vec<bsqlite.OwnedVal> = [
+        sql_text(c.at.root), sql_text(c.at.path), .Int(now), sql_text(first.summary), sql_count(turns.len())
+        sql_count(found), sql_count([f.title.len() for f in first.findings if f.severity == "high"].len())
+        sql_count(done), sql_count(last.findings.len()), sql_count(c.before), sql_count(after), bsqlite.OwnedVal.bool(c.used.is_some()), sql_text(told)
+    ]
+    if c.session > 0 {
+        vals.push(.Int(c.session))
+        let n = db.exec_params("UPDATE sessions SET root = ?1, path = ?2, updated = ?3, summary = ?4, turns = ?5, findings = ?6, high = ?7, done = ?8, last = ?9, lines_before = ?10, lines_after = ?11, used = ?12, told = ?13 WHERE id = ?14", vals)?
+        if n > 0 { return c.session }
+        let _ = vals.try_remove(vals.len() - 1)
+    }
+    let _ = db.exec_params("INSERT INTO sessions(root, path, started, updated, summary, turns, findings, high, done, last, lines_before, lines_after, used, told) VALUES(?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", vals)?
+    db.last_insert_rowid()
+}
+
+/// Every session, the newest first.
+pub fn list_sessions(mut db: bsqlite.Database) -> Vec<Session> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let r = db.query("SELECT id, root, path, started, archived, summary, turns, findings, high, done, last, lines_before, lines_after, used, instr(told, '\"task\":true'), instr(told, '\"talk\":true'), substr(told, 1, 400) FROM sessions ORDER BY started DESC, id DESC")?
+    let out: Vec<Session> = []
+    for i in 0..r.len() {
+        out.push(Session {
+            id: int_at(r, i, 0), at: Target { root: text_at_cell(r, i, 1), path: text_at_cell(r, i, 2) }, when: when_text(int_at(r, i, 3))
+            archived: int_at(r, i, 4) != 0, summary: text_at_cell(r, i, 5), turns: count_at(r, i, 6), findings: count_at(r, i, 7), high: count_at(r, i, 8)
+            done: count_at(r, i, 9), last: count_at(r, i, 10), before: count_at(r, i, 11), after: count_at(r, i, 12), used: int_at(r, i, 13) != 0, task: int_at(r, i, 14) != 0, talk: int_at(r, i, 15) != 0, ask: first_ask(text_at_cell(r, i, 16))
+        })
+    }
+    let l = db.query("SELECT session, kind, url, commit_id, state FROM links ORDER BY id")?
+    for i in 0..l.len() {
+        let id = int_at(l, i, 0)
+        if (out.find_index { x => x.id == id }) is .Some(at) {
+            out[at].links.push(Link { kind: text_at_cell(l, i, 1), url: text_at_cell(l, i, 2), commit: text_at_cell(l, i, 3), state: text_at_cell(l, i, 4) })
+        }
+    }
+    out
+}
+
+/// The first question in the beginning of a `Told`, on one line. A long one is cut between words.
+pub fn first_ask(told: str) -> str {
+    let start = r#"{"turns":[{"ask":""#
+    if !told.starts_with(start) { return "" }
+    let rest = told[start.len()..told.len()].clone()
+    let skip = false
+    let end = rest.len()
+    let space: u64 = 0
+    let bytes = std.bytes.of_str(rest)
+    for i in 0..bytes.len() {
+        if skip { skip = false; continue }
+        if bytes[i] == 92u8 { skip = true }
+        else if bytes[i] == 32u8 { space = i }
+        else if bytes[i] == 34u8 { end = i; break }
+    }
+    let whole = end < rest.len()
+    let text = try { std.json.decode<str>("\"${rest[0..if whole { end } else { space }]}\"")? } catch { std.json.Bad { .. } => return "" }
+    let line = std.text.join([w.clone() for w in text.replace("\n", " ").split(" ") if !w.is_empty()], " ")
+    if whole || line.is_empty() { line } else { "$line…" }
+}
+
+pub fn read_session(mut db: bsqlite.Database, id: i64) -> Option<(Target, Told)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query_params("SELECT root, path, told FROM sessions WHERE id = ?1", [.Int(id)])?
+    if r.is_empty() { return .None }
+    let told = try { std.json.decode<Told>(text_at_cell(r, 0, 2))? } catch { std.json.Bad { .. } => return .None }
+    .Some((Target { root: text_at_cell(r, 0, 0), path: text_at_cell(r, 0, 1) }, told))
+}
+
+/// Links a session that is still in the history. One that was deleted leaves nothing behind.
+pub fn link_session(mut db: bsqlite.Database, session: i64, link: Link, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query_params("SELECT id FROM sessions WHERE id = ?1", [.Int(session)])?.is_empty() { return }
+    let _ = db.exec_params("INSERT INTO links(session, kind, url, commit_id, state, made) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", [.Int(session), sql_text(link.kind), sql_text(link.url), sql_text(link.commit), sql_text(link.state), .Int(now)])?
+}
+
+pub fn mark_pull(mut db: bsqlite.Database, url: str, state: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE links SET state = ?2 WHERE url = ?1 AND kind = 'pr'", [sql_text(url), sql_text(state)])?
+}
+
+pub fn shelve_session(mut db: bsqlite.Database, id: i64, on: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE sessions SET archived = ?2 WHERE id = ?1", [.Int(id), bsqlite.OwnedVal.bool(on)])?
+}
+
+/// Deletes a session. Its text stays in free pages of the file until `clean_up` runs, which the same
+/// change leaves written down in case Kokumi closes before.
+pub fn forget_session(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction { mut d =>
+        let _ = d.exec_params("DELETE FROM links WHERE session = ?1", [.Int(id)])?
+        let _ = d.exec_params("DELETE FROM sessions WHERE id = ?1", [.Int(id)])?
+        let _ = d.exec("INSERT INTO chores(name) VALUES('vacuum')")?
+    }?
+}
+
+/// Writes the file again without what was deleted, when there is something to clean.
+pub fn clean_up(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query("SELECT name FROM chores")?.is_empty() { return }
+    let _ = db.exec("VACUUM")?
+    let _ = db.exec("DELETE FROM chores")?
+}
+
+/// Why the history failed, for the person.
+fn history_why(e: bsqlite.Error) -> str {
+    match e {
+        .Busy => "otro programa lo está usando"
+        .Full => "no hay espacio en el disco"
+        .Io => "falló la lectura o la escritura en el disco"
+        .Unsupported => "es de una versión más nueva de Kokumi"
+        _ => bsqlite.error_text(e)
+    }
+}
+
+/// Seconds since 1970 as people say it here: `28 dic 2026, 19:30`.
+fn when_text(at: i64) -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: at * 1_000_000_000 }
+    let d = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    let date = std.time.format_date(d.date).split("-")
+    let time = std.time.format_time(d.time)
+    if date.len() != 3 || time.len() < 5 { return "" }
+    let months = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+    let m = std.num.parse_u64(date[1]) ?? 1
+    "${std.num.parse_u64(date[2]) ?? 1} ${months[(m - 1) % 12]} ${date[0]}, ${time[0..5]}"
+}

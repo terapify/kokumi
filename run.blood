@@ -1,0 +1,125 @@
+/// Runs git, gh and claude with an environment that never stops to ask a question.
+namespace kokumi
+
+/// The programs and folders Kokumi works with. Tests point them at temporary folders and stubs.
+@derive(std.Json, Eq)
+pub struct Tools {
+    pub home: str
+    pub support: str
+    /// `PATH` for every child: an app opened from Finder starts with almost none.
+    pub path: str
+    pub git: str = ""
+    pub gh: str = ""
+    pub claude: str = ""
+    /// More `NAME=value` pairs for every child.
+    pub env: Vec<str> = []
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+fn oops(message: str) -> Oops { Oops { message: message.clone() } }
+
+fn io_message(e: std.sys.IoError) -> str {
+    if e.path.is_empty() { "$e" } else { "${e.path}: $e" }
+}
+
+/// Finds the tools. `KOKUMI_HOME` moves everything to another home folder, for tests and demos.
+pub fn Tools.find() -> Tools needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("KOKUMI_HOME") ?? std.sys.Env.var("HOME") ?? ""
+    let path = "/opt/homebrew/bin:/usr/local/bin:$home/.local/bin:$home/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if std.sys.Env.var("PATH") is .Some(inherited) { path = "$inherited:$path" }
+    Tools {
+        support: "$home/Library/Application Support/Kokumi"
+        git: find_program(path, "git")
+        gh: find_program(path, "gh")
+        claude: find_program(path, "claude")
+        home: move home
+        path: move path
+    }
+}
+
+fn find_program(path: str, name: str) -> str needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        if dir.is_empty() { continue }
+        let full = "$dir/$name"
+        if (try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }) { return full }
+    }
+    ""
+}
+
+/// Everything a child needs from its caller besides the program itself.
+pub struct Call {
+    pub dir: str = ""
+    pub env: Vec<str> = []
+    /// A file to read as standard input.
+    pub stdin: str = ""
+    pub seconds: u64 = 60
+}
+
+/// `argv` with the environment every child gets.
+pub fn Tools.command(t: Tools, argv: Vec<str>, call: Call) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/env")
+    for pair in ["HOME=${t.home}", "PATH=${t.path}", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "LC_ALL=en_US.UTF-8"] {
+        std.sys.arg(mut cmd, pair)
+    }
+    for pair in t.env { std.sys.arg(mut cmd, pair) }
+    for pair in call.env { std.sys.arg(mut cmd, pair) }
+    if !call.stdin.is_empty() {
+        for a in ["/bin/sh", "-c", r#"f="$1"; shift; exec "$@" < "$f""#, "kokumi"] { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, call.stdin)
+    }
+    for a in argv { std.sys.arg(mut cmd, a) }
+    if !call.dir.is_empty() { std.sys.in_dir(mut cmd, call.dir) }
+    cmd
+}
+
+/// Runs `argv` and returns whatever it did, failing only when it could not run or finish.
+pub fn Tools.run(t: Tools, argv: Vec<str>, call: Call) -> std.sys.Output needs { std.sys.Process } fails { Oops } {
+    if argv.is_empty() || argv[0].is_empty() { fail oops("Falta un programa que Kokumi necesita.") }
+    let cmd = t.command(argv, call)
+    std.sys.timeout(mut cmd, call.seconds * SECOND)
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail oops("${base_name(argv[0])} tardó más de ${call.seconds} segundos y lo detuve.")
+        e => fail oops("No pude ejecutar ${base_name(argv[0])}: ${io_message(e)}")
+    }
+}
+
+/// Runs `git` in `root` and returns what it printed, without the last newline.
+pub fn Tools.git_in(t: Tools, root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Oops } {
+    t.git_with(root, args, Call {})?
+}
+
+pub fn Tools.git_with(t: Tools, root: str, args: Vec<str>, move call: Call) -> str needs { std.sys.Process } fails { Oops } {
+    let argv: Vec<str> = [t.git.clone(), "-C", root.clone()]
+    for a in args { argv.push(a.clone()) }
+    let out = t.run(argv, call)?
+    if !ok(out) { fail oops("git ${args[0]}: ${last_words(out)}") }
+    chomp(out.stdout)
+}
+
+pub fn ok(out: std.sys.Output) -> bool { out.status == std.sys.Exit.Code { code: 0 } }
+
+fn chomp(s: str) -> str {
+    if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// The end of what a failed program said, short enough for a message.
+fn last_words(out: std.sys.Output) -> str {
+    let said = if out.stderr.trim().is_empty() { out.stdout.trim().clone() } else { out.stderr.trim().clone() }
+    let lines = said.lines()
+    let from = if lines.len() > 6 { lines.len() - 6 } else { 0 }
+    let tail = std.text.join(lines.slice(from, lines.len()), "\n")
+    if tail.is_empty() { "terminó con ${out.status}" } else { tail }
+}
+
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The folder part of `path`, or "" at the top.
+pub fn dir_name(path: str) -> str {
+    let name = base_name(path)
+    if name.len() == path.len() { return "" }
+    path[0..path.len() - name.len() - 1].clone()
+}

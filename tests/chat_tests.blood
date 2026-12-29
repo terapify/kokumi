@@ -1,0 +1,231 @@
+/// The conversation: the stream of Claude Code, the answer that is still arriving, and the changes.
+namespace kokumi
+
+test "an answer can be read wherever it stops" {
+    let full = std.json.encode(Audit {
+        summary: "Dice \"hola\"\ny ñ 😀", proposed: "# App\n\nUsa pnpm.\n"
+        findings: [Finding { severity: "high", title: "T, uno", detail: "D: [x] {y}", quote: "q", edits: [Swap { before: "a", after: "b" }] }, Finding { severity: "low", title: "Dos", detail: "" }]
+    })
+    // Claude escapes what is not ASCII in some answers.
+    let escaped = full.replace("😀", "\\ud83d\\ude00")
+    for text in [full, escaped] {
+        for i in 0..text.len() + 1 {
+            if !text.is_char_boundary(i) { continue }
+            let closed = close_json(text[0..i])
+            if i == 0 { continue }
+            let v = std.json.Value.parse(closed)?
+            assert v.is_object()
+            let (a, started) = read_partial(text[0..i])
+            assert "Dice \"hola\"\ny ñ 😀".starts_with(a.summary) && "# App\n\nUsa pnpm.\n".starts_with(a.proposed)
+            assert !started || a.findings.len() == 2
+        }
+        let (a, started) = read_partial(text)
+        assert started && a.proposed == "# App\n\nUsa pnpm.\n" && a.findings[0].title == "T, uno"
+    }
+}
+
+test "the stream shows the work, the text and the answer in order" {
+    let c = Chat { at: Target { root: "/web", path: "CLAUDE.md" }, busy: true, turns: [Turn {}] }
+    let lines = [
+        r#"{"type":"system","subtype":"init","tools":["Read"]}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Voy a "}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"revisar."}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"Read","input":{}}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\""}}}"#
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/web/src/a.ts"}}]}}"#
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Grep","input":{"pattern":"pnpm"}}]}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"secreto"}}}"#
+        r#"{"type":"algo_nuevo"}"#
+        "esto no es JSON"
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","name":"StructuredOutput","input":{}}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"Bi"}}}"#
+    ]
+    for l in lines { c.hear(std.bytes.of_str(l)) }
+    assert c.busy && c.turns[0].said == "Voy a revisar." && c.turns[0].looked == ["Leyó src/a.ts", "Buscó «pnpm»"]
+    let (a, started) = read_partial(c.turns[0].raw)
+    assert a.summary == "Bi" && !started
+    c.hear(std.bytes.of_str(r#"{"type":"system","subtype":"api_retry"}"#))
+    assert c.retrying
+    c.hear(std.bytes.of_str(r#"{"type":"result","is_error":false,"structured_output":{"summary":"Bien","findings":[],"proposed":"x\n"}}"#))
+    assert !c.busy && !c.retrying && c.proposed == .Some("x\n") && c.turns[0].raw.is_empty()
+}
+
+test "a message is one line of JSON" {
+    let line = message_line("dos\nlíneas \"y\" comillas")
+    assert line.ends_with("\n") && !line[0..line.len() - 1].contains("\n")
+    assert std.json.Value.parse(line)?.is_object()
+}
+
+test "keeping some changes gives exactly those changes" {
+    let a = "1\n2\n3\n4\n5\n6"
+    let b = "1\ndos\n3\n4\n4.5\n5\n6\n7\n"
+    let (rows, blocks) = review_rows(a, b)
+    assert blocks.len() >= 3 && [r.block for r in rows if r.kind is .Head].len() == blocks.len()
+    let all = [i for i in 0..blocks.len()]
+    assert compose(a, b, []) == b && compose(a, b, all) == a
+    assert compose(a, b, [0]) == "1\n2\n3\n4\n4.5\n5\n6\n7\n"
+    assert compose(a, b, [1]) == "1\ndos\n3\n4\n5\n6\n7\n"
+    // Every subset has only whole lines of one text or the other.
+    for mask in 0u64..8 {
+        let off = [i for i in 0u64..3 if (mask >> i) & 1 == 1]
+        for l in compose(a, b, off).lines() { assert a.lines().contains(l) || b.lines().contains(l) }
+    }
+}
+
+test "a finding points to the changes that contain its words" {
+    let a = "# App\n\nUsa npm.\n\nSIEMPRE prueba.\n\nFin.\n"
+    let b = "# App\n\nUsa pnpm.\n\nSIEMPRE prueba.\n\nFin.\n\nNo toques `dist/`.\n"
+    let (_, blocks) = review_rows(a, b)
+    let found: Vec<Finding> = [
+        Finding { severity: "high", title: "cita", detail: "", quote: "Usa npm." }
+        Finding { severity: "low", title: "agrega", detail: "", edits: [Swap { after: "No toques `dist/`." }] }
+        Finding { severity: "low", title: "sin cambio", detail: "", quote: "SIEMPRE prueba." }
+        Finding { severity: "low", title: "inventada", detail: "", edits: [Swap { before: "no existe", after: "tampoco" }] }
+        Finding { severity: "low", title: "dos", detail: "", edits: [Swap { before: "Usa npm.", after: "Usa pnpm." }, Swap { after: "No toques" }] }
+    ]
+    assert links_of(found, a, b, blocks) == [[0], [1], [], [], [0, 1]]
+}
+
+test "text that has not arrived is not shown as removed" {
+    let a = "1\n2\n3\n4\n5\n"
+    assert live_rows(a, "").is_empty() && live_rows(a, "1").is_empty()
+    for text in ["1\n2\n", "1\n2\nnu", "1\n2\nnueva\n", "1\nnueva\n3\n4"] {
+        let rows = live_rows(a, text)
+        for r in rows { if r.kind is .Removed { assert r.text == "2" } }
+    }
+    assert [r.text.clone() for r in live_rows(a, "1\n2\nnueva\n") if r.kind is .Added] == ["nueva"]
+}
+
+/// Waits until Claude answers, as the window does between two frames.
+fn wait_answer(mut phones: Vec<Phone>, mut s: State) needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..500 {
+        let _ = listen(mut phones, mut s, 1)
+        if !s.chats[0].busy { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+fn send_all(t: Tools, mut phones: Vec<Phone>, mut s: State) needs { std.sys.Process, std.sys.Fs } {
+    for w in std.mem.take(mut s.wires) { dial(t, mut phones, mut s, w, 1) }
+}
+
+test "one process answers every question about a file, and stopping it leaves nothing running" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        // Cuts an accent between two writes, fills standard error, and sends a long line.
+        let _ = l.sh(r#"
+cat > bin/claude <<'C'
+#!/bin/sh
+echo $$ >> "$HOME/pids.txt"; echo "$@" > "$HOME/args.txt"; echo "key=[$ANTHROPIC_API_KEY]" > "$HOME/key.txt"; pwd -P > "$HOME/cwd.txt"
+n=0
+while IFS= read -r line; do
+  n=$((n+1)); printf '%s\n' "$line" > "$HOME/in$n.txt"
+  case "$line" in *'"DUERME"'*) exec sleep 300;; *'"MUERE"'*) echo "sin sesión" >&2; exit 1;; esac
+  head -c 200000 /dev/zero | tr '\0' 'e' >&2
+  big=$(head -c 200000 /dev/zero | tr '\0' 'x')
+  printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a\303'; sleep 0.05; printf '\261o"}}}\n'
+  printf '{"type":"result","is_error":false,"structured_output":{"summary":"turno %s","findings":[],"proposed":"%s\\n"}}\n' "$n" "$big"
+done
+C
+chmod +x bin/claude"#, l.dir)?
+        t.claude = "${l.dir}/bin/claude"
+        t.env.push("ANTHROPIC_API_KEY=clave")
+        let s = only_state(scan_repo(t, l.repo, false))
+        let phones = Vec.new_linear<Phone>()
+        defer Vec.drain_with(move phones) { move p => hang_up(move p) }
+        let at = Target { root: l.repo.clone(), path: "CLAUDE.md" }
+        s.on(.Go { at: at.clone() })
+        s.on(.RunAudit)
+        send_all(t, mut phones, mut s)
+        wait_answer(mut phones, mut s)
+        assert s.chats[0].turns[0].said == "año" && s.chats[0].turns[0].error.is_empty()
+        let .Some(p) = s.chats[0].proposed.clone() else { assert false; return }
+        assert p.len() == 200001
+        s.on(.Ask { text: "otra vez" })
+        s.on(.Send)
+        send_all(t, mut phones, mut s)
+        wait_answer(mut phones, mut s)
+        let .Some(a) = s.chats[0].turns[1].audit.clone() else { assert false; return }
+        assert a.summary == "turno 2" && phones.len_linear() == 1
+        let args = l.sh("cat args.txt", t.home)?
+        assert args.contains("--restricted") && args.contains("--tools Read,Glob,Grep") && args.contains("--no-session-persistence")
+        assert l.sh("cat key.txt", t.home)? == "key=[]" && l.sh("cat cwd.txt", t.home)?.ends_with(base_name(l.repo))
+
+        s.on(.Ask { text: "DUERME" })
+        s.on(.Send)
+        send_all(t, mut phones, mut s)
+        std.sys.Clock.sleep(std.time.millis(300))
+        s.on(.StopAudit)
+        send_all(t, mut phones, mut s)
+        assert phones.len_linear() == 0
+        assert l.sh(r"for q in $(cat pids.txt); do kill -0 $q 2>/dev/null && echo $q; done; true", t.home)? == ""
+
+        // The next question starts another process, which has to hear what was said.
+        s.on(.Ask { text: "sigue" })
+        s.on(.Send)
+        send_all(t, mut phones, mut s)
+        wait_answer(mut phones, mut s)
+        let first = l.sh("cat in1.txt", t.home)?
+        assert first.contains("turno 2") && first.contains("sigue") && first.contains("<archivo")
+
+        s.on(.Ask { text: "MUERE" })
+        s.on(.Send)
+        send_all(t, mut phones, mut s)
+        wait_answer(mut phones, mut s)
+        assert s.chats[0].turns[s.chats[0].turns.len() - 1].error.contains("sin sesión") && s.chats[0].proposed.is_some()
+        t.claude = "${l.dir}/bin/no-existe"
+        s.on(.Retry)
+        send_all(t, mut phones, mut s)
+        wait_answer(mut phones, mut s)
+        assert !s.chats[0].busy && !s.chats[0].turns[s.chats[0].turns.len() - 1].error.is_empty()
+    }
+}
+
+test "the conversation follows its end until the person scrolls up" {
+    let f = Follow {}
+    assert f.step(0.0, 100.0) == 100.0
+    assert f.step(100.0, 130.0) == 30.0
+    // Three points up, and the text keeps growing.
+    let _ = f.step(130.0, 130.0)
+    assert f.step(127.0, 160.0) == 0.0 && f.step(127.0, 200.0) == 0.0
+    assert f.step(199.0, 200.0) == 1.0 && f.step(200.0, 240.0) == 40.0
+    // The area got shorter: nobody scrolled.
+    assert f.step(50.0, 50.0) == 0.0 && f.step(50.0, 90.0) == 40.0
+}
+
+test "a long question does not wait for the process to read it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let _ = l.sh(r#"
+cat > bin/claude <<'C'
+#!/bin/sh
+sleep 1
+IFS= read -r line; printf '%s' "$line" | wc -c | tr -d ' ' > "$HOME/size.txt"
+printf '{"type":"result","is_error":false,"structured_output":{"summary":"listo","findings":[],"proposed":"x"}}\n'
+cat > /dev/null
+C
+chmod +x bin/claude"#, l.dir)?
+        t.claude = "${l.dir}/bin/claude"
+        let s = only_state(scan_repo(t, l.repo, false))
+        let at = Target { root: l.repo.clone(), path: "CLAUDE.md" }
+        for r in 0..s.snap.repos.len() { for d in 0..s.snap.repos[r].docs.len() { s.snap.repos[r].docs[d].text = "una línea cualquiera\n".repeat(20_000) } }
+        let phones = Vec.new_linear<Phone>()
+        defer Vec.drain_with(move phones) { move p => hang_up(move p) }
+        s.on(.Go { at: at.clone() })
+        s.on(.RunAudit)
+        send_all(t, mut phones, mut s)
+        // The process sleeps before it reads, so most of the question is still here.
+        assert phones[0].say.len() > 0
+        wait_answer(mut phones, mut s)
+        assert !s.chats[0].busy && s.chats[0].turns[0].error.is_empty() && phones[0].say.len() == 0
+        let size = l.sh("cat size.txt", t.home)?
+        assert size.len() >= 6
+    }
+}

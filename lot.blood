@@ -1,0 +1,515 @@
+/// A change to many files at once. One conversation reads every instruction file and lists the ones
+/// to touch. The person trims the list, and then each file gets an ordinary conversation of its own,
+/// so what comes out is reviewed, adjusted and saved like any other proposal.
+namespace kokumi
+
+/// Where the conversation that plans lives, as if it were one more global file.
+pub const LOT_PATH: str = "kokumi/lote"
+
+/// Conversations that work at the same time.
+priv const LOT_WIDTH: u64 = 3
+
+pub fn lot_target() -> Target { Target { path: LOT_PATH.clone() } }
+
+pub fn Target.is_lot(t: Target) -> bool { t.root.is_empty() && t.path == LOT_PATH }
+
+/// How far the person took a file of the list.
+@derive(Copy, Eq, Show)
+pub enum Stage { Planned, Waiting, Started, Sending, Sent }
+
+/// What the list says about a file, which also depends on its conversation and its draft.
+@derive(Copy, Eq, Show)
+pub enum Standing { Blocked, Planned, Waiting, Working, Stopped, Failed, Same, Ready, Undoes, Moved, Drafted, Replaced, Sending, Sent }
+
+pub struct Item {
+    pub at: Target
+    pub why: str = ""
+    pub ask: str
+    /// It is in, unless the person left it out. `out` remembers that while it cannot be changed.
+    pub on: bool = true
+    pub out: bool = false
+    /// Why it cannot be changed, or "".
+    pub problem: str = ""
+    pub stage: Stage = .Planned
+    /// Why its session or its pull request failed, or "".
+    pub error: str = ""
+    /// Something the person has to know about it, or "".
+    pub note: str = ""
+    pub url: str = ""
+    /// The branch is up and the person still has to open the pull request.
+    pub by_hand: bool = false
+    /// The conversation that worked on it. Another one about the same file is not part of this.
+    run: u64 = 0
+    /// The number of that conversation in the history, once it is closed.
+    session: i64 = 0
+    /// What the file says and what it would say, with the lines that adds and removes.
+    pub pair: Option<Swap> = .None
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    /// The person had the change on screen as it is now.
+    pub seen: bool = false
+    /// What `pair` came from.
+    source: Option<Source> = .None
+}
+
+@derive(Eq)
+struct Source { before: str, after: str, off: Vec<u64>, drafted: bool }
+
+/// A file that already went out, for a list that opens again from the history.
+@derive(std.Json)
+pub struct Went { pub root: str, pub path: str, pub ask: str, pub url: str, pub by_hand: bool, pub note: str }
+
+/// What goes out together: every file of a repo in one pull request, or one file saved on its own.
+/// It carries the texts the person agreed to, whatever is typed later.
+pub struct Parcel { pub root: str, pub paths: Vec<str>, pub pull: bool, changes: Vec<Change>, was: str }
+
+/// A file on the publish dialog, with the text that would go out.
+pub struct Ready { pub at: Target, text: str }
+
+pub struct Lot {
+    pub items: Vec<Item> = []
+    /// The file whose change is open in the list.
+    pub open: Option<u64> = .None
+    pub running: bool = false
+    pub title: str = ""
+    pub body: str = ""
+    pub parcels: Vec<Parcel> = []
+    pub sending: Option<Parcel> = .None
+    /// What the open publish dialog is about.
+    pub out: Vec<Ready> = []
+    pub failed: u64 = 0
+    pub sent: u64 = 0
+    /// Of those, how many were saved on their own, without a pull request.
+    pub saved: u64 = 0
+    /// Of the ones that went out, how many still need something from the person.
+    pub loose: u64 = 0
+}
+
+fn State.lot_item(s: State, at: Target) -> Option<u64> { s.lot.items.find_index { x => x.at == at } }
+
+/// The conversation that plans, from the start.
+fn State.new_lot(mut s: State) {
+    let at = lot_target()
+    let ask = ""
+    if s.chat_at(at) is .Some(i) { ask = s.chats[i].ask.clone(); s.let_go(i) }
+    s.lot = Lot {}
+    s.chats.push(Chat { at, ask })
+}
+
+/// The list cannot change while something is using it.
+pub fn State.lot_is_free(s: State) -> bool { !s.lot.running && s.lot.sending.is_none() }
+
+fn State.send_plan(mut s: State, ask: str) {
+    let at = lot_target()
+    let .Some(i) = s.chat_at(at) else { return }
+    let files: Vec<Listed> = []
+    for g in s.snap.globals.docs {
+        let one = Target { path: g.path.clone() }
+        files.push(Listed { repo: "", path: g.path.clone(), text: s.reading(one), problem: s.locked(one) })
+    }
+    let empty: Vec<str> = []
+    for r in s.snap.repos {
+        if !r.problem.is_empty() { continue }
+        let mine = s.files(r)
+        if mine.is_empty() { empty.push(r.root.clone()) }
+        for path in mine {
+            let one = Target { root: r.root.clone(), path: path.clone() }
+            files.push(Listed { repo: r.root.clone(), path: path.clone(), text: s.reading(one), problem: s.locked(one) })
+        }
+    }
+    let known = std.text.join(["${f.repo}/${f.path}\n${f.problem}\n${f.text}" for f in files], "\n")
+    let whole = plan_prompt(files, empty, s.chats[i].turns, ask)
+    // The files may be others by now, and a process that is still open only knows the old ones.
+    let line = if known != s.chats[i].known { whole.clone() } else { ask.clone() }
+    s.chats[i].known = known
+    s.chats[i].busy = true
+    s.chats[i].chosen = s.config.model.clone()
+    s.chats[i].turns.push(Turn { ask: ask.clone() })
+    s.wires.push(.Say { at, line: message_line(line), whole: message_line(whole), reach: Reach { dirs: s.readable(), plan: true } })
+}
+
+/// The folders that a conversation without a repo of its own may read. Never the ones of the agents:
+/// next to the global files there are transcripts and sessions of everything the person did.
+pub fn State.readable(s: State) -> Vec<str> {
+    let out = [r.root.clone() for r in s.snap.repos if r.problem.is_empty()]
+    if s.snap.globals.ready { out.push(s.snap.globals.dir.clone()) }
+    out
+}
+
+/// The file Claude means. It may write the path or the repo in more than one way.
+fn State.step_target(s: State, x: Step) -> Target {
+    let root = x.repo.trim().clone()
+    while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+    let path = x.path.trim().clone()
+    if path.starts_with("./") { path = path[2..path.len()].clone() }
+    if root.is_empty() {
+        for g in s.snap.globals.docs { if path == g.path || path == g.live || path == short_live(g) { return Target { path: g.path.clone() } } }
+        return Target { path }
+    }
+    if s.snap.repo(root).is_none() {
+        let named = [r.root.clone() for r in s.snap.repos if r.name == root]
+        if named.len() == 1 { root = named[0].clone() }
+    }
+    if path.starts_with("$root/") { path = path[root.len() + 1..path.len()].clone() }
+    Target { root, path }
+}
+
+/// Why a file of the list cannot be changed, or "".
+fn State.step_problem(s: State, at: Target, ask: str) -> str {
+    if at.root.is_empty() {
+        if s.snap.global(at.path).is_none() { return "No es uno de tus globales." }
+    } else {
+        let .Some(r) = s.snap.repo(at.root) else { return "Este repo no está en tu lista." }
+        if !r.problem.is_empty() { return r.problem.clone() }
+        if !s.files(r).contains(at.path) && at.path != "CLAUDE.md" && at.path != "AGENTS.md" { return "Este archivo no existe, y Kokumi solo crea CLAUDE.md o AGENTS.md en la raíz." }
+    }
+    if ask.trim().is_empty() { return "Claude no dijo qué cambiar aquí." }
+    s.locked(at)
+}
+
+/// Turns the last plan into the list on screen. A file that is already under way, with the same
+/// assignment, stays as it is, and what the person left out stays out.
+fn State.fill_lot(mut s: State) {
+    let .Some(i) = s.chat_at(lot_target()) else { return }
+    let .Some(j) = s.chats[i].answer() else { return }
+    let old = std.mem.take(mut s.lot.items)
+    s.lot.open = .None
+    s.lot.title = s.chats[i].turns[j].title.clone()
+    let steps = s.chats[i].turns[j].plan.clone()
+    let fresh: Vec<Item> = []
+    for x in steps {
+        let at = s.step_target(x)
+        if (fresh.find_index { f => f.at == at }) is .Some(n) { fresh[n].ask.push("\n${x.ask}"); continue }
+        fresh.push(Item { at, why: x.why.clone(), ask: x.ask.clone() })
+    }
+    for f in fresh {
+        let x = f.clone()
+        x.problem = s.step_problem(x.at, x.ask)
+        x.on = x.problem.is_empty()
+        if (old.find_index { o => o.at == x.at }) is .Some(n) {
+            if old[n].stage != .Planned && old[n].ask == x.ask { s.lot.items.push(old[n].clone()); continue }
+            if old[n].out || old[n].problem.is_empty() && !old[n].on { x.on = false; x.out = true }
+            if old[n].stage != .Planned { x.note = "La instrucción cambió, así que hay que prepararlo otra vez." }
+            // The same one again, still to be done: the person already decided about it.
+            else if old[n].ask == x.ask && old[n].problem.is_empty() && x.problem.is_empty() { s.lot.items.push(old[n].clone()); continue }
+        }
+        if (s.chats[i].sent.find_index { w => w.root == x.at.root && w.path == x.at.path }) is .Some(n) {
+            let w = s.chats[i].sent[n].clone()
+            x.url = w.url.clone()
+            x.by_hand = w.by_hand
+            if w.ask == x.ask { x.stage = .Sent; x.note = w.note.clone() }
+            else { x.on = false; x.out = true; x.note = "Ya se aplicó la instrucción anterior. Márcalo solo si también quieres esta." }
+        }
+        s.lot.items.push(x)
+    }
+}
+
+/// The conversation that worked on a file of the list, while it is still the one open about it.
+pub fn State.lot_chat(s: State, x: Item) -> Option<u64> {
+    let .Some(i) = s.chat_at(x.at) else { return .None }
+    if x.run > 0 && s.chats[i].run == x.run { .Some(i) } else { .None }
+}
+
+/// A proposal waits for the person. One that only repeats the draft it was used in does not.
+fn State.waits(s: State, i: u64) -> bool {
+    let .Some(p) = s.chats[i].proposed else { return false }
+    !(p == s.chats[i].base && s.chats[i].used.is_some() && s.draft_at(s.chats[i].at).is_some())
+}
+
+pub fn State.standing(s: State, x: Item) -> Standing {
+    match x.stage {
+        .Planned => return if x.problem.is_empty() { .Planned } else { .Blocked }
+        .Waiting => return .Waiting
+        .Sending => return .Sending
+        .Sent => return .Sent
+        .Started => ()
+    }
+    let .Some(i) = s.lot_chat(x) else { return .Replaced }
+    if s.chats[i].busy { return .Working }
+    // Over a text that is no longer the one on the main branch, nothing can go out.
+    let old = s.is_stale(x.at) || !s.locked(x.at).is_empty()
+    if s.waits(i) {
+        if old || s.moved(x.at) { return .Moved }
+        if x.added + x.removed == 0 { return .Same }
+        if x.pair is .Some(p) { if p.after == s.snap.original(x.at) { return .Undoes } }
+        return .Ready
+    }
+    if s.chats[i].used.is_some() && s.draft_at(x.at).is_some() { return if old { .Moved } else { .Drafted } }
+    let n = s.chats[i].turns.len()
+    if n > 0 {
+        let why = s.chats[i].turns[n - 1].error.clone()
+        if !why.is_empty() { return if why == STOPPED { .Stopped } else { .Failed } }
+    }
+    .Same
+}
+
+/// The files the person chose that are in one of these states.
+pub fn State.lot_in(s: State, those: Vec<Standing>) -> Vec<u64> {
+    [i for i in 0..s.lot.items.len() if s.lot.items[i].on && those.contains(s.standing(s.lot.items[i]))]
+}
+
+/// What the change of a file comes from: a proposal that waits, or the draft it was used in.
+fn State.source_of(s: State, x: Item) -> Option<Source> {
+    let .Some(i) = s.lot_chat(x) else { return .None }
+    if s.chats[i].busy { return .None }
+    if s.waits(i) { if s.chats[i].proposed is .Some(p) { return .Some(Source { before: s.chats[i].base.clone(), after: p.clone(), off: s.chats[i].off.clone(), drafted: false }) } }
+    if s.chats[i].used.is_none() || s.draft_at(x.at).is_none() { return .None }
+    .Some(Source { before: s.snap.original(x.at), after: s.reading(x.at), off: [], drafted: true })
+}
+
+/// Brings the change of each file up to date.
+fn State.count_lot(mut s: State) {
+    for n in 0..s.lot.items.len() {
+        if !(s.lot.items[n].stage is .Started) { continue }
+        if s.page is .File && s.at == s.lot.items[n].at && !(s.tab is .Edit) { s.lot.items[n].seen = true }
+        let from = s.source_of(s.lot.items[n])
+        if s.lot.items[n].source == from { continue }
+        let pair: Option<Swap> = if from is .Some(f) { .Some(Swap { before: f.before.clone(), after: if f.drafted { f.after.clone() } else { using(f.before, f.after, f.off).0 } }) } else { .None }
+        let added: u64 = 0
+        let removed: u64 = 0
+        if pair is .Some(p) { for e in diff.diff_lines(p.before, p.after) { match e.op { .Insert => added += e.b_len, .Delete => removed += e.a_len, .Equal => () } } }
+        let same = if pair is .Some(p) { if s.lot.items[n].pair is .Some(q) { p.after == q.after } else { false } } else { true }
+        // Using a proposal does not make it another change. A new one has to arrive in front of the person.
+        if !same { s.lot.items[n].seen = s.page is .File && (s.at == s.lot.items[n].at || s.at.is_lot() && s.lot.open == .Some(n)) }
+        s.lot.items[n].source = from
+        s.lot.items[n].pair = pair
+        s.lot.items[n].added = added
+        s.lot.items[n].removed = removed
+    }
+}
+
+/// Starts a session for each of these files, a few at a time.
+fn State.run_lot(mut s: State, those: Vec<u64>) {
+    if those.is_empty() || s.lot.sending.is_some() { return }
+    if s.chat_at(lot_target()) is .Some(i) { if s.chats[i].busy { return } }
+    for n in those { s.lot.items[n].stage = .Waiting; s.lot.items[n].error = ""; s.lot.items[n].note = ""; s.lot.items[n].url = "" }
+    s.lot.running = true
+    s.advance_lot()
+}
+
+/// Gives the next files a session as the others finish.
+fn State.advance_lot(mut s: State) {
+    if !s.lot.running { return }
+    let busy: u64 = 0
+    for x in s.lot.items { if s.standing(x) is .Working { busy += 1 } }
+    for n in 0..s.lot.items.len() {
+        if busy >= LOT_WIDTH { break }
+        if !(s.lot.items[n].stage is .Waiting) { continue }
+        let at = s.lot.items[n].at.clone()
+        let why = s.locked(at)
+        if s.chat_at(at) is .Some(i) { if s.chats[i].busy { why = "Claude ya está contestando sobre este archivo. Espera a que termine y vuelve a intentarlo." } }
+        if why.is_empty() && s.is_stale(at) { why = "Tu borrador parte de una versión anterior del archivo. Ábrelo, decide qué conservar y vuelve a intentarlo." }
+        if !why.is_empty() { s.lot.items[n].stage = .Planned; s.lot.items[n].error = why; continue }
+        s.lot.items[n].stage = .Started
+        s.lot.items[n].source = .None
+        s.lot.items[n].pair = .None
+        s.begin(at, true, false)
+        s.runs += 1
+        s.lot.items[n].run = s.runs
+        if s.chat_at(at) is .Some(i) { s.chats[i].run = s.runs }
+        s.send(at, s.lot.items[n].ask.clone())
+        busy += 1
+    }
+    if busy > 0 { return }
+    s.lot.running = false
+    if s.page is .File && s.at.is_lot() { return }
+    if s.chat_at(lot_target()) is .Some(i) { s.chats[i].unread = true }
+    let bad = s.lot_in([.Failed]).len()
+    if bad > 0 { s.say(.Bad, "Terminaron los cambios en lote, pero ${if bad == 1 { "falló 1 archivo" } else { "fallaron $bad archivos" }}.") } else { s.say(.Good, "Terminaron los cambios en lote. Falta que los revises.") }
+}
+
+/// Stops the sessions that are working, or the pull requests that have not gone out.
+fn State.stop_lot(mut s: State) {
+    if s.lot.running {
+        for n in 0..s.lot.items.len() {
+            if s.lot.items[n].stage is .Waiting { s.lot.items[n].stage = .Planned; continue }
+            if !(s.standing(s.lot.items[n]) is .Working) { continue }
+            let .Some(i) = s.lot_chat(s.lot.items[n]) else { continue }
+            s.cut(i)
+        }
+        s.lot.running = false
+    }
+    for p in std.mem.take(mut s.lot.parcels) { s.settle_items(p, .Started, "") }
+}
+
+/// The files that can go out as they are.
+pub fn State.lot_ready(s: State) -> Vec<u64> { s.lot_in([.Ready, .Drafted]) }
+
+pub fn State.ready_ats(s: State) -> Vec<Target> { [s.lot.items[n].at.clone() for n in s.lot_ready()] }
+
+/// The repos of these files that get a pull request, and the files that are saved on their own.
+pub fn State.lot_shape(s: State, those: Vec<Target>) -> (Vec<str>, Vec<str>) {
+    let repos: Vec<str> = []
+    let alone: Vec<str> = []
+    for at in those {
+        if s.has_remote(at.root) { let name = repo_name(s, at.root); if !repos.contains(name) { repos.push(name) } } else { alone.push(name_of(s, at)) }
+    }
+    (repos, alone)
+}
+
+fn State.has_remote(s: State, root: str) -> bool { if s.snap.repo(root) is .Some(r) { r.has_remote } else { false } }
+
+/// Files whose change also carries something the person wrote, before or after Claude did its part.
+pub fn State.lot_mixed(s: State, those: Vec<Target>) -> Vec<str> {
+    let out: Vec<str> = []
+    for at in those {
+        let .Some(i) = s.chat_at(at) else { continue }
+        if s.draft_at(at).is_none() { continue }
+        let mine = if !s.waits(i) { if s.chats[i].used is .Some(u) { u.before != s.snap.original(at) || u.after != s.reading(at) } else { true } } else { s.chats[i].base != s.snap.original(at) }
+        if mine { out.push(name_of(s, at)) }
+    }
+    out
+}
+
+/// The ones whose change the person has not opened.
+pub fn State.lot_unseen(s: State, those: Vec<Target>) -> Vec<str> { [name_of(s, x.at) for x in s.lot.items if !x.seen && those.contains(x.at)] }
+
+/// Whether the title is used for something: a pull request, or the commit of a global file.
+pub fn State.lot_titled(s: State) -> bool { (s.lot.out.find_index { o => o.at.root.is_empty() || s.has_remote(o.at.root) }).is_some() }
+
+/// What the change to many files is doing: its plan, its files or its pull requests.
+pub fn State.lot_live(s: State) -> Pulse {
+    let plan = s.live("", lot_target().path)
+    if !s.lot_is_free() { return .Working }
+    if plan is .Answered && !s.lot_in([.Failed]).is_empty() { .Failed } else { plan }
+}
+
+/// The list may be about to change while Claude answers.
+fn State.planning(s: State) -> bool { if s.chat_at(lot_target()) is .Some(i) { s.chats[i].busy } else { false } }
+
+fn State.ask_publish_lot(mut s: State) {
+    s.count_lot()
+    if s.saving || !s.lot_is_free() || s.planning() || s.lot_ready().is_empty() { return }
+    s.lot.out.clear()
+    for n in s.lot_ready() { if s.lot.items[n].pair is .Some(p) { s.lot.out.push(Ready { at: s.lot.items[n].at.clone(), text: p.after.clone() }) } }
+    s.title = if s.lot.title.is_empty() { "Actualiza las instrucciones de los agentes" } else { s.lot.title.clone() }
+    s.body = ""
+    s.dialog = .PublishLot
+}
+
+/// Sends exactly what the dialog was about. What changed while it was open stays in the list.
+fn State.publish_lot(mut s: State) {
+    if s.saving || !s.lot_is_free() || s.planning() || s.lot_titled() && s.title.trim().is_empty() { return }
+    s.dialog = .None
+    s.lot.title = s.title.trim().clone()
+    s.lot.body = s.body.clone()
+    s.lot.failed = 0
+    s.lot.sent = 0
+    s.lot.saved = 0
+    s.lot.loose = 0
+    s.count_lot()
+    for o in std.mem.take(mut s.lot.out) {
+        let .Some(n) = s.lot_item(o.at) else { continue }
+        let same = s.lot_ready().contains(n) && (if s.lot.items[n].pair is .Some(p) { p.after == o.text } else { false })
+        if same && s.standing(s.lot.items[n]) is .Ready { same = s.accept(o.at) }
+        let change = s.changes(o.at.root).find { c => c.path == o.at.path && c.text == o.text }
+        let was = if s.draft_at(o.at) is .Some(d) { s.drafts[d].base.clone() } else { "" }
+        if !same || change.is_none() {
+            s.lot.failed += 1
+            s.lot.items[n].error = "Cambió mientras lo publicabas. Revísalo y vuelve a intentarlo."
+            continue
+        }
+        let .Some(c) = change else { continue }
+        s.lot.items[n].stage = .Sending
+        s.lot.items[n].error = ""
+        let pull = s.has_remote(o.at.root)
+        let mine: Option<u64> = if pull { s.lot.parcels.find_index { p => p.root == o.at.root } } else { .None }
+        if mine is .Some(p) { s.lot.parcels[p].paths.push(o.at.path.clone()); s.lot.parcels[p].changes.push(c.clone()) }
+        else { s.lot.parcels.push(Parcel { root: o.at.root.clone(), paths: [o.at.path.clone()], pull, changes: [c.clone()], was }) }
+    }
+    if s.lot.parcels.is_empty() { s.say(.Bad, "No se publicó ningún archivo: cambiaron mientras los publicabas."); return }
+    s.next_parcel()
+}
+
+/// Sends the next pull request. They go one by one, so a failure is easy to follow.
+fn State.next_parcel(mut s: State) {
+    while !s.saving {
+        let .Some(p) = s.lot.parcels.try_remove(0) else {
+            if s.lot.sending.is_none() { return }
+            s.lot.sending = .None
+            s.say(if s.lot.failed + s.lot.loose > 0 { .Bad } else { .Good }, lot_result(s.lot.sent - s.lot.saved, s.lot.saved, s.lot.failed, s.lot.loose))
+            s.rescan()
+            return
+        }
+        s.lot.sending = .Some(p.clone())
+        if p.pull {
+            let able = if s.snap.repo(p.root) is .Some(r) { r.has_remote && r.problem.is_empty() } else { false }
+            if !able { s.parcel_failed("Este repo ya no tiene un remoto, o Kokumi no pudo leerlo."); continue }
+            let req = PublishRequest { root: p.root.clone(), title: s.lot.title.clone(), body: s.lot.body.clone(), changes: p.changes.clone() }
+            s.saving = true
+            s.jobs.push(Job { work: .Publish { root: p.root.clone(), changes: p.changes.clone() }, args: ["publish"], input: std.json.encode(req) })
+            return
+        }
+        s.save_text(Target { root: p.root.clone(), path: p.paths[0].clone() }, p.changes[0].text, p.was, s.lot.title.clone())
+        if !s.saving { s.parcel_failed("Este archivo ya no se puede editar.") }
+    }
+}
+
+/// `pulled` files went up with their pull request and `saved` ones have none.
+fn lot_result(pulled: u64, saved: u64, failed: u64, loose: u64) -> str {
+    let parts: Vec<str> = []
+    if pulled > 0 { parts.push(if pulled == 1 { "se subió 1" } else { "se subieron $pulled" }) }
+    if saved > 0 { parts.push(if saved == 1 { "se guardó 1" } else { "se guardaron $saved" }) }
+    if failed > 0 { parts.push(if failed == 1 { "falló 1" } else { "fallaron $failed" }) }
+    if parts.is_empty() { return "No se publicó ningún archivo." }
+    // The first one says what they are.
+    parts[0].push(if parts[0].ends_with(" 1") { " archivo" } else { " archivos" })
+    let last = parts[parts.len() - 1].clone()
+    let text = if parts.len() == 1 { last } else { "${std.text.join([parts[i].clone() for i in 0..parts.len() - 1], ", ")} y $last" }
+    let out = "${std.text.upper(text[0..1])}${text[1..text.len()]}."
+    if loose > 0 { "$out ${if loose == 1 { "En 1 falta un paso tuyo" } else { "En $loose falta un paso tuyo" }}: la lista dice cuál." }
+    else if failed > 0 { "$out La lista dice por qué." } else { out }
+}
+
+fn State.settle_items(mut s: State, p: Parcel, stage: Stage, error: str) {
+    for n in 0..s.lot.items.len() {
+        if s.lot.items[n].at.root != p.root || !p.paths.contains(s.lot.items[n].at.path) || !(s.lot.items[n].stage is .Sending) { continue }
+        s.lot.items[n].stage = stage
+        s.lot.items[n].error = error.clone()
+    }
+}
+
+/// The draft of each file stays, so the person can fix what is wrong and send it again.
+fn State.parcel_failed(mut s: State, why: str) {
+    let .Some(p) = s.lot.sending.clone() else { return }
+    s.lot.failed += p.paths.len()
+    s.settle_items(p, .Started, why)
+}
+
+/// A file of the list went out, from here or from its own screen. `note` is what the person has to
+/// know about it, and `loose` says that something is left to do.
+fn State.lot_sent(mut s: State, at: Target, url: str, by_hand: bool, note: str, loose: bool) {
+    let .Some(n) = s.lot_item(at) else { return }
+    if !(s.lot.items[n].stage is .Sending) {
+        // Only if what went out had the change in it, and not just what the person wrote.
+        if !(s.lot.items[n].stage is .Started) || !s.carrying.contains(at) { return }
+    }
+    s.lot.items[n].stage = .Sent
+    s.lot.items[n].url = url.clone()
+    s.lot.items[n].by_hand = by_hand
+    s.lot.items[n].note = note.clone()
+    s.lot.items[n].error = ""
+    if s.lot.sending.is_some() { s.lot.sent += 1; if !s.has_remote(at.root) { s.lot.saved += 1 }; if loose { s.lot.loose += 1 } }
+    let .Some(i) = s.chat_at(lot_target()) else { return }
+    let ask = s.lot.items[n].ask.clone()
+    s.chats[i].sent.retain { w => w.root != at.root || w.path != at.path }
+    s.chats[i].sent.push(Went { root: at.root.clone(), path: at.path.clone(), ask, url: url.clone(), by_hand, note: note.clone() })
+    s.write_down(i)
+}
+
+/// Remembers which files of the list have their change in what is about to be saved.
+fn State.carry(mut s: State, root: str, paths: Vec<str>) {
+    let out = [x.at.clone() for x in s.lot.items if x.at.root == root && paths.contains(x.at.path) && s.standing(x) is .Drafted]
+    s.carrying = out
+}
+
+/// Looks again, after a scan, at why some files could not be changed.
+fn State.review_lot(mut s: State) {
+    for n in 0..s.lot.items.len() {
+        if !(s.lot.items[n].stage is .Planned) { continue }
+        let now = s.step_problem(s.lot.items[n].at, s.lot.items[n].ask)
+        if now.is_empty() == s.lot.items[n].problem.is_empty() { s.lot.items[n].problem = now; continue }
+        s.lot.items[n].on = now.is_empty() && !s.lot.items[n].out
+        s.lot.items[n].problem = now
+    }
+}

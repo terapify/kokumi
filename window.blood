@@ -1,0 +1,646 @@
+/// Runs the window: child processes, the native editor, and drafts on disk. Everything with an
+/// effect happens here, between two turns of the event loop.
+namespace kokumi
+
+/// A child process, what it has printed, and what to do with its answer.
+struct Running { work: Work, child: std.sys.IoChild, out: std.bytes.Bytes, err: std.bytes.Bytes, ended: bool = false }
+
+/// Claude Code answering for one file. It stays open between questions, so it remembers the
+/// conversation without a session of its own on disk.
+struct Phone { at: Target, api_key: bool, model: Vec<str>, reach: Reach, child: std.sys.IoChild, say: std.bytes.Bytes, out: std.bytes.Bytes, err: std.bytes.Bytes, used: u64, ending: u64 = 0 }
+
+/// How long Claude Code gets to stop the commands it started before Kokumi ends it by force.
+priv const FAREWELL_NS: u64 = 4_000_000_000
+
+/// How long an open conversation waits for the next question. After that Kokumi closes the process
+/// and, if the person comes back, tells a new one what was said.
+priv const IDLE_NS: u64 = 600_000_000_000
+
+/// How much of what a child says on standard error is worth keeping.
+priv const MAX_ERRORS: u64 = 16_384
+
+priv const TICK_MS: i64 = 80
+/// How long to wait before trying again to write the history.
+priv const RETRY_S: i64 = 3
+priv const REFRESH_MIN: i64 = 15
+
+/// What a native field currently holds, to tell typing apart from a change made by the app.
+struct Shown { at: Target, text: str, ready: bool, dark: Option<bool> = .None }
+
+fn kept_path(t: Tools) -> str { "${t.support}/drafts.json" }
+
+/// The process that has the window.
+fn pid_path(t: Tools) -> str { "${t.support}/window.pid" }
+
+/// Where a second launch leaves the file it was asked to open.
+fn request_path(t: Tools) -> str { "${t.support}/open.json" }
+
+fn load_kept(t: Tools, mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let path = kept_path(t)
+    if !exists(path) { return }
+    if read_file(path) is .Some(text) {
+        let k = try { std.json.decode<Kept>(text)? } catch { std.json.Bad { .. } => { set_aside(path, mut s); return } }
+        s.drafts = k.drafts
+        s.pulls = k.pulls
+        s.panes = k.panes
+    } else { set_aside(path, mut s) }
+}
+
+/// Keeps a history that cannot be read, and what SQLite left next to it, so a new one can start.
+/// Returns where it is now, or "".
+fn set_history_aside(t: Tools) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let path = history_path(t)
+    let copy = "$path.${stamp()}"
+    try {
+        std.sys.Fs.rename(path, copy)?
+        for tail in ["-journal", "-wal", "-shm"] { if exists("$path$tail") { std.sys.Fs.rename("$path$tail", "$copy$tail")? } }
+        copy
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Keeps a drafts file that cannot be read, so the next edit does not write over it.
+fn set_aside(path: str, mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let copy = "$path.${stamp()}"
+    try {
+        std.sys.Fs.rename(path, copy)?
+        s.say(.Bad, "No pude leer tus borradores. Los dejé en $copy.")
+    } catch { e => s.say(.Bad, "No pude leer tus borradores en $path: ${io_message(e)}") }
+}
+
+/// Hands `at` to the window that is already open, because two of them would overwrite each other's drafts.
+fn hand_over(t: Tools, at: Target) -> u8 needs { Native, std.sys.Fs, std.sys.Stdio } {
+    try { if !at.is_overview() { save_file(request_path(t), std.json.encode(at))? } } catch { Oops { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+    Native.bring_forward(std.num.parse_i32((read_file(pid_path(t)) ?? "").trim()) ?? 0)
+    std.sys.Stdio.eprintln("Kokumi ya está abierto. Sigue en esa ventana.")
+    0
+}
+
+/// Goes to the file another launch asked for.
+fn take_request(t: Tools, mut s: State) -> bool needs { std.sys.Fs } {
+    let path = request_path(t)
+    let .Some(text) = read_file(path) else { return false }
+    discard(path)
+    let at = try { std.json.decode<Target>(text)? } catch { std.json.Bad { .. } => return false }
+    s.on(.Go { at })
+    true
+}
+
+fn save_kept(t: Tools, s: State) needs { std.sys.Fs } fails { Oops } {
+    save_file(kept_path(t), std.json.encode(Kept { drafts: s.drafts.clone(), pulls: s.pulls.clone(), panes: s.panes }))?
+}
+
+/// Starts a job as another copy of this program, so nothing it waits for can freeze the window.
+fn start(me: str, job: Job) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = if job.work is .Open { std.sys.command("/usr/bin/open") } else { std.sys.command(me) }
+    let skip: u64 = if job.work is .Open { 1 } else { 0 }
+    for i in skip..job.args.len() { std.sys.arg(mut cmd, job.args[i]) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    try { child.write_all(job.input)? } catch { e => { child.abort(); fail e } }
+    child.close_stdin()
+    child
+}
+
+/// Opens the window, on `at` when it names a file. Returns the exit status.
+pub fn run_window(at: Target, tab: Tab) -> u8 needs { ui.WindowHost, Native, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let t = Tools.find()
+    let lock = try {
+        std.sys.Fs.make_dir_all(t.support)?
+        std.sys.Fs.try_lock_path("${t.support}/window")?
+    } catch { e => { std.sys.Stdio.eprintln("No pude usar ${t.support}: ${io_message(e)}"); return 1 } }
+    let .Some(held) = move lock else { return hand_over(t, at) }
+    defer std.sys.Fs.Lock.release(move held)
+    try { save_file(pid_path(t), "${std.sys.Process.pid()}")? } catch { Oops { message } => std.sys.Stdio.eprintln(message) }
+    let me = std.sys.Process.self_path() ?? ""
+    let s = State { at: at.clone(), tab, dark: Native.dark() == 1, home: t.home.clone() }
+    load_kept(t, mut s)
+    reread_config(t, mut s)
+    if !s.config_error.is_empty() { s.scan_error = s.config_error.clone() }
+    // Only when there is one: the file appears with the first audit.
+    if exists(history_path(t)) { take_notes(t, mut s, true) }
+    s.scan(false)
+
+    let wake = Native.wake_fd()
+    let shown = Shown { at: Target {}, text: "", ready: false }
+    let asked = Shown { at: Target {}, text: "", ready: false }
+    let edge = false
+    let notes_left: u64 = 0
+    let notes_at: u64 = 0
+    let running = Vec.new_linear<Running>()
+    defer Vec.drain_with(move running) { move r => stop(move r) }
+    let phones = Vec.new_linear<Phone>()
+    defer Vec.drain_with(move phones) { move p => hang_up(move p) }
+    let end = Follow {}
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+
+    while r.next(mut s, { st, mut sh =>
+        sh.window_with(1u8, "Kokumi", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 760.0 }, min: .Some(ui.Size { w: 860.0, h: 520.0 }) }
+            theme: if st.dark { .Dark } else { .Light }
+            capacity: 16384
+        })
+        sh.on_change { info => Msg.Focused { on: info.focused } }
+        sh.fd(wake, .Edited)
+        if st.is_busy() { sh.every("tick", std.time.millis(TICK_MS), .Tick) }
+        else if (st.chats.find_index { c => c.full }) is .Some(_) { sh.every("alone", std.time.seconds(1), .Tick) }
+        if st.history_retry { sh.every("history", std.time.seconds(RETRY_S), .Tick) }
+        if st.calls > 0 { sh.every("idle", std.time.seconds(60), .Tick) }
+        if st.auto_fetch { sh.every("refresh", std.time.seconds(REFRESH_MIN * 60), .Refresh) }
+    }, { _, st, mut v => draw(st, mut v) }, { mut st, move m, mut c =>
+        let was = st.asks_title()
+        if m is .Edited {
+            Native.wake_drain()
+            // What was typed right before a shortcut has to count.
+            let _ = take_typing(mut shown, mut asked, mut st)
+            while command_of(Native.take_command()) is .Some(what) { st.on(move what) }
+        } else if m is .FocusTitle { c.focus(title_field(st.dialog is .PublishLot)) }
+        else { st.on(move m) }
+        // The field takes the caret once it is on screen, one frame after the dialog opens.
+        if !was && st.asks_title() { c.after(std.time.millis(60), .FocusTitle) }
+        // Before the next frame, which draws them.
+        st.refresh_rows()
+    }) {
+        // macOS may have changed between light and dark.
+        let dark = Native.dark() == 1
+        if dark != s.dark { s.dark = dark; r.invalidate_all() }
+        // Typing first: a click may have moved the selection in this same turn.
+        if take_typing(mut shown, mut asked, mut s) { r.invalidate_all() }
+        if s.ask_folder is .Some(globals) {
+            s.ask_folder = .None
+            let path = choose_folder(if globals { dir_name(s.config.globals) } else { t.home.clone() })
+            if !path.is_empty() { s.on(.Set { tweak: if globals { .Globals { path } } else { .AddRoot { path } } }) }
+            r.invalidate_all()
+        }
+        if s.reread { reread_config(t, mut s); r.invalidate_all() }
+        if !s.tweaks.is_empty() { take_tweaks(t, mut s); r.invalidate_all() }
+        for job in std.mem.take(mut s.jobs) {
+            try { running.push_linear(Running { work: job.work.clone(), child: start(me, job)?, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }) } catch {
+                e => s.finish(job.work.clone(), false, "", io_message(e))
+            }
+            r.invalidate_all()
+        }
+        for w in std.mem.take(mut s.wires) {
+            dial(t, mut phones, mut s, w, r.now_ns())
+            r.invalidate_all()
+        }
+        if listen(mut phones, mut s, r.now_ns()) { r.invalidate_all() }
+        // What failed waits a little, unless there is something new to write.
+        if s.notes.len() > notes_left || s.history_retry && r.now_ns() >= notes_at {
+            take_notes(t, mut s, false)
+            notes_left = s.notes.len()
+            notes_at = r.now_ns() + RETRY_S.to_u64() * 1_000_000_000
+            r.invalidate_all()
+        }
+        s.calls = phones.len_linear()
+        s.leaving = is_leaving(phones)
+        collect(mut running, mut s, mut r)
+        s.running = running.len_linear()
+        if take_request(t, mut s) { r.invalidate_all() }
+        if s.dirty {
+            s.dirty = false
+            try { save_kept(t, s)? } catch { Oops { message } => s.toast = .Some(Toast { tone: .Bad, text: message }) }
+        }
+        s.refresh_rows()
+        follow(mut r, s, mut end)
+        if s.reveal is .Some(block) {
+            s.reveal = .None
+            jump(mut r, s, block)
+        }
+        sync_editor(mut shown, s, r)
+        if sync_ask(mut asked, mut s, r) { r.invalidate_all() }
+        point(mut r, s, mut edge)
+    }
+    // The window may close in the same turn as the last click.
+    if s.dirty { try { save_kept(t, s)? } catch { Oops { message } => std.sys.Stdio.eprintln(message) } }
+    if !s.notes.is_empty() { take_notes(t, mut s, false) }
+    0
+}
+
+/// Takes what the person typed in the native fields since the last time. Returns whether there was any.
+fn take_typing(mut shown: Shown, mut asked: Shown, mut s: State) -> bool needs { Native } {
+    let news = false
+    if shown.ready {
+        let now = editor_text(FILE_TEXT)
+        if now != shown.text { s.write(shown.at, now); shown.text = move now; news = true }
+    }
+    if asked.ready {
+        let now = editor_text(ASK_TEXT)
+        if now != asked.text {
+            if s.chat_at(asked.at) is .Some(i) { s.chats[i].ask = now.clone() }
+            asked.text = move now
+            news = true
+        }
+    }
+    news
+}
+
+/// Writes the changes from the settings screen, one by one, and looks at the repos again.
+fn take_tweaks(t: Tools, mut s: State) needs { std.sys.Fs } {
+    for tw in std.mem.take(mut s.tweaks) {
+        try {
+            s.config = tweak_config(t, tw)?
+            s.auto_fetch = s.config.fetch
+        } catch { Oops { message } => { s.config_error = message; return } }
+        // The others do not change what a scan finds. Repos that were not in the list may be old.
+        match tw {
+            .Fetch { .. } | .ApiKey { .. } | .Model { .. } | .Effort { .. } => ()
+            .AddRoot { .. } | .Hide { on: false, .. } => s.look_again(s.auto_fetch)
+            _ => s.look_again(false)
+        }
+    }
+}
+
+/// Brings the settings on screen up to date with the file, which the person may have edited.
+fn reread_config(t: Tools, mut s: State) needs { std.sys.Fs } {
+    s.reread = false
+    try {
+        s.config = read_config(t)?
+        s.auto_fetch = s.config.fetch
+        s.config_error = ""
+    } catch { Oops { message } => s.config_error = message }
+}
+
+/// Brings the history on disk up to date and reads the list again. `only_read` skips the writing.
+/// What cannot be written stays in `notes`, in its order, for the next time.
+fn take_notes(t: Tools, mut s: State, only_read: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let notes = if only_read { [] } else { std.mem.take(mut s.notes) }
+    let i: u64 = 0
+    try {
+        let db = open_history(history_path(t))?
+        defer db.close()
+        while i < notes.len() { take_note(mut db, mut s, notes[i])?; i += 1 }
+        clean_up(mut db)?
+        s.past = list_sessions(mut db)?
+        s.history_error = ""
+        s.history_retry = false
+    } catch { e => {
+        // Opening an audit later, out of nowhere, would be a surprise.
+        let left = [notes[n].clone() for n in i..notes.len() if !(notes[n] is .Open { .. })]
+        if e is .Corrupt || e is .InvalidHeader || e is .Truncated {
+            let copy = set_history_aside(t)
+            if !copy.is_empty() { s.start_history_over(left); s.say(.Bad, "No pude leer el historial, así que empecé otro. El anterior quedó en $copy."); return }
+        }
+        s.history_retry = e is .Busy || e is .Full || e is .Io
+        let path = history_path(t)
+        let why = if s.history_retry { "No pude usar el historial: ${history_why(e)}. Lo sigo intentando." } else { "No pude usar el historial en $path: ${history_why(e)}. No lo toqué." }
+        if s.history_retry { for n in s.notes { left.push(n.clone()) }; s.notes = left }
+        // Once is enough: the history screen keeps saying it.
+        if why != s.history_error { s.say(.Bad, why) }
+        s.history_error = why
+    } }
+}
+
+/// Goes on with an empty history. The numbers of the old one mean nothing in it.
+fn State.start_history_over(mut s: State, left: Vec<Note>) {
+    s.past.clear()
+    for i in 0..s.chats.len() {
+        s.chats[i].session = 0
+        if s.chats[i].undo.clone() is .Some(u) { u.from = 0; s.chats[i].undo = .Some(u) }
+    }
+    for i in 0..s.lot.items.len() { s.lot.items[i].session = 0 }
+    for i in 0..s.drafts.len() { s.drafts[i].from = 0 }
+    s.dirty = true
+    s.history_error = ""
+    s.history_retry = false
+    s.notes.clear()
+    for n in left {
+        match n {
+            .Keep { .. } => s.notes.push(n.clone())
+            .Write { chat } => { let c = chat.clone(); c.session = 0; s.notes.push(.Write { chat: c }) }
+            _ => ()
+        }
+    }
+}
+
+fn take_note(mut db: bsqlite.Database, mut s: State, n: Note) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    match n {
+        .Keep { at } => if s.chat_at(at) is .Some(i) {
+            // A conversation without an answer has nothing worth keeping.
+            if s.chats[i].answer().is_none() { return }
+            s.chats[i].session = keep_session(mut db, s.chats[i], now)?
+        }
+        .Write { chat } => if chat.answer().is_some() { let _ = keep_session(mut db, chat, now)? }
+        .Link { session, link } => link_session(mut db, session, link, now)?
+        .Pull { url, state } => mark_pull(mut db, url, state)?
+        .Shelve { id, on } => shelve_session(mut db, id, on)?
+        .Forget { id } => forget_session(mut db, id)?
+        .Open { id } => {
+            if read_session(mut db, id)? is .Some(found) { s.reopen(id, found.0, found.1.clone()) }
+            else { s.say(.Bad, "No pude leer ese chat.") }
+        }
+    }
+}
+
+/// Shows the resize cursor over the edge of a column.
+fn point(mut r: ui.app.Runner<u8, Msg>, s: State, mut edge: bool) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(1u8) else { return }
+    let on = s.dragging.is_some()
+    if r.take_slot(ix) is .Some(slot) {
+        let id = slot.session.scene.hovered()
+        on = on || id == side_grip() || id == talk_grip()
+        r.restore_slot(ix, move slot)
+    }
+    if on == edge { return }
+    edge = on
+    let _ = r.with_window(1u8) { mut w => let _ = w.set_cursor(if on { .ResizeEW } else { .Default }) }
+}
+
+/// There is a child process to wait for, or about to be.
+pub fn State.is_busy(s: State) -> bool {
+    s.scanning || s.saving || s.leaving || s.running > 0 || !s.jobs.is_empty() || s.dialog is .Publish || !s.wires.is_empty() || (s.chats.find_index { c => c.busy }) is .Some(_)
+}
+
+fn stop(move r: Running) needs { std.sys.Process } {
+    let Running { child, .. } = move r
+    child.abort()
+}
+
+fn hang_up(move p: Phone) needs { std.sys.Process } {
+    let Phone { child, reach, .. } = move p
+    // The app is closing, so there is no later turn to wait in.
+    if reach.full && ask_to_leave(child) { let _ = try { child.wait_within(FAREWELL_NS / 2)?.is_some() } catch { std.sys.IoError { .. } => false } }
+    child.abort()
+}
+
+/// Asks a process to close on its own. Ended by force, Claude Code leaves the commands it was
+/// running behind.
+fn ask_to_leave(child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(child.pid().to_u64(), 15)?; true } catch { _ => false }
+}
+
+fn is_leaving(phones: Vec<Phone>) -> bool {
+    for i in 0..phones.len_linear() { if phones[i].ending > 0 { return true } }
+    false
+}
+
+/// Sends a question to the process of its file, starting one when there is none.
+fn dial(t: Tools, mut phones: Vec<Phone>, mut s: State, w: Wire, now: u64) needs { std.sys.Process, std.sys.Fs } {
+    match w {
+        .Stop { at, same } => drop_phone(mut phones, mut s, at, same, now)
+        .Say { at, line, whole, reach } => {
+            let i = phone_of(phones, at)
+            let c = try { read_config(t)? } catch { Oops { message } => { s.hung_up(at, message); return } }
+            let api_key = c.audit_with_api_key
+            let model = c.model_flags()
+            if i < phones.len_linear() {
+                // An open process keeps paying, and reaching, the way it started.
+                let gone = phones[i].api_key != api_key || phones[i].reach != reach || phones[i].model != model || try { phones[i].child.try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+                if !gone {
+                    phones[i].used = now
+                    phones[i].say.push_str(line)
+                    speak(mut phones[i])
+                    return
+                }
+                drop_phone(mut phones, mut s, at, true, now)
+            }
+            try {
+                let how: Vec<str> = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+                for f in model { how.push(f.clone()) }
+                let argv = claude_command(t, at.root, reach, api_key, how)
+                std.sys.Fs.make_dir_all("${t.support}/tmp")?
+                let child = std.sys.spawn_io(t.command(argv, Call { dir: claude_dir(t, at.root) }), std.sys.SpawnOptions.piped())?
+                phones.push_linear(Phone { at: at.clone(), api_key, model, reach: reach.clone(), child, say: std.bytes.Bytes.from_vec(std.bytes.of_str(whole)), out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), used: now })
+                speak(mut phones[phones.len_linear() - 1])
+            } catch {
+                e => s.hung_up(at, "No pude abrir Claude Code: ${io_message(e)}")
+            }
+        }
+    }
+}
+
+/// The place of the process for `at`, or the length of the list.
+fn phone_of(phones: Vec<Phone>, at: Target) -> u64 {
+    for i in 0..phones.len_linear() { if phones[i].at == at && phones[i].ending == 0 { return i } }
+    phones.len_linear()
+}
+
+fn drop_phone(mut phones: Vec<Phone>, mut s: State, at: Target, same: bool, now: u64) needs { std.sys.Process } {
+    let i = phone_of(phones, at)
+    if i < phones.len_linear() && phones[i].reach.full {
+        // What it did up to now has to be known, unless the file already has another conversation.
+        let idle = same && if s.chat_at(at) is .Some(c) { !s.chats[c].busy } else { false }
+        if idle { let news = false; let _ = hear_phone(mut phones[i], mut s, mut news, now) }
+        if ask_to_leave(phones[i].child) { phones[i].ending = now + FAREWELL_NS; return }
+    }
+    if phones.try_remove(i) is .Some(p) { hang_up(move p) }
+}
+
+/// Reads what every process has said so far. Returns whether anything changed.
+fn listen(mut phones: Vec<Phone>, mut s: State, now: u64) -> bool needs { std.sys.Process } {
+    let news = false
+    let i: u64 = 0
+    while i < phones.len_linear() {
+        if phones[i].ending > 0 {
+            let gone = try { phones[i].child.try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+            if !gone && now < phones[i].ending { i += 1; continue }
+            if phones.try_remove(i) is .Some(Phone { child, .. }) { child.abort() }
+            continue
+        }
+        let ended = hear_phone(mut phones[i], mut s, mut news, now)
+        let busy = if s.chat_at(phones[i].at) is .Some(c) { s.chats[c].busy } else { false }
+        if !ended && (busy || now - phones[i].used < IDLE_NS) { i += 1; continue }
+        if !ended && phones[i].reach.full { let of = phones[i].at.clone(); drop_phone(mut phones, mut s, of, false, now); continue }
+        let .Some(Phone { at, child, err, .. }) = phones.try_remove(i) else { return news }
+        if !ended { child.abort(); continue }
+        news = true
+        try {
+            let end = child.close()?
+            s.hung_up(at, said_wrong(move err, end))
+        } catch { std.sys.IoError { .. } => s.hung_up(at, "") }
+    }
+    news
+}
+
+/// Writes as much of what is pending as the process takes now. A long question does not fit in one
+/// go, and waiting for the process to read it would freeze the window.
+fn speak(mut p: Phone) {
+    while p.say.len() > 0 {
+        let n = try { p.child.write_some(p.say.view_of())? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            // It is gone: the end of its output tells the person.
+            std.sys.IoError { .. } => { p.say = std.bytes.Bytes.new(); return }
+        }
+        p.say.consume(n)
+    }
+}
+
+/// Reads standard error too, or a child that says a lot there would wait forever.
+fn drain_errors(mut child: std.sys.IoChild, mut err: std.bytes.Bytes) {
+    while true {
+        let n = try { child.read_stderr_within(mut err, 0)? } catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
+        if err.len() > MAX_ERRORS { err.consume(err.len() - MAX_ERRORS) }
+    }
+}
+
+/// The last thing a child said on standard error, or how it ended.
+fn said_wrong(move err: std.bytes.Bytes, end: std.sys.Output) -> str {
+    let said = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move err))
+    said.push(end.stderr)
+    last_words(std.sys.Output { status: end.status, stdout: "", stderr: without_steps(said) })
+}
+
+/// Hands over the complete lines of one process. Returns whether it closed its output.
+fn hear_phone(mut p: Phone, mut s: State, mut news: bool, now: u64) -> bool {
+    let ended = false
+    speak(mut p)
+    drain_errors(mut p.child, mut p.err)
+    while !ended {
+        let n = try { p.child.read_stdout_within(mut p.out, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { ended = true }
+    }
+    // Lines are cut as bytes: a read may stop in the middle of an accent.
+    let from: u64 = 0
+    let end = p.out.len()
+    for i in 0..end {
+        if p.out.view_of()[i] == '\n' {
+            s.hear(p.at, p.out.view_range(from, i))
+            from = i + 1
+            news = true
+            p.used = now
+        }
+    }
+    if from > 0 { p.out.consume(from) }
+    ended
+}
+
+/// Moves a scroll area by `dy` points.
+fn scroll_by(mut r: ui.app.Runner<u8, Msg>, area: ui.Id, dy: f32) {
+    let .Some(ix) = r.find_slot(1u8) else { return }
+    if r.take_slot(ix) is .Some(slot) {
+        let most = if slot.session.scene.scroll_range_of(area) is .Some(range) { range.most } else { 0.0 }
+        let _ = slot.session.scene.eph.scroll_by(area, dy, most, slot.session.scene.now_ns)
+        r.restore_slot(ix, move slot)
+    }
+    r.invalidate_all()
+}
+
+/// Whether the conversation sticks to its end while it grows. Any move up lets go, however small, so
+/// a slow scroll is never pulled back; coming back to the end holds on again.
+struct Follow { of: str = "", on: bool = true, at: f32 = 0.0 }
+
+/// Takes where the area is and how far it goes. Returns how much to scroll.
+fn Follow.step(mut f: Follow, at: f32, most: f32) -> f32 {
+    // An area that got shorter moves up on its own.
+    if at < f.at - 0.5 && most >= f.at { f.on = false }
+    if at >= most - 2.0 { f.on = true }
+    f.at = at
+    if f.on { most - at } else { 0.0 }
+}
+
+fn follow(mut r: ui.app.Runner<u8, Msg>, s: State, mut f: Follow) {
+    let .Some(i) = s.chat_at(s.at) else { return }
+    if !s.chats[i].busy { return }
+    // Another file, or a new question, starts at the end.
+    let of = "${s.at.root}/${s.at.path}#${s.chats[i].turns.len()}"
+    if f.of != of { f = Follow { of } }
+    let .Some(ix) = r.find_slot(1u8) else { return }
+    let dy: f32 = 0.0
+    if r.take_slot(ix) is .Some(slot) {
+        let id = thread_area()
+        if slot.session.scene.scroll_range_of(id) is .Some(range) { dy = f.step(slot.session.scene.scroll_of(id), range.most) }
+        r.restore_slot(ix, move slot)
+    }
+    if dy > 0.0 { scroll_by(mut r, thread_area(), dy) }
+}
+
+/// Scrolls the review to one change.
+fn jump(mut r: ui.app.Runner<u8, Msg>, s: State, block: u64) {
+    let .Some(row) = s.rows.find_index { w => w.kind is .Head && w.block == block + 1 } else { return }
+    let .Some(ix) = r.find_slot(1u8) else { return }
+    let dy: f32 = 0.0
+    if r.take_slot(ix) is .Some(slot) {
+        if slot.session.scene.rect_of(review_area()) is .Some(area) {
+            if slot.session.scene.rect_of(review_area().index(row)) is .Some(head) { dy = head.y - area.y - 8.0 }
+        }
+        r.restore_slot(ix, move slot)
+    }
+    if dy != 0.0 { scroll_by(mut r, review_area(), dy) }
+}
+
+/// Hands the state every job that finished, and never waits for one.
+fn collect(mut running: Vec<Running>, mut s: State, mut r: ui.app.Runner<u8, Msg>) needs { std.sys.Process, ui.WindowHost } {
+    let i: u64 = 0
+    while i < running.len_linear() {
+        let ended = pump(mut running[i])
+        if running[i].work is .Setup {
+            // A look from here on would miss what `close` reads, but by then the answer is here too.
+            if s.advance(step_of(std.sys.decode_utf8_lossy(std.slice.to_vec(running[i].err.view_of())))) { r.invalidate_all() }
+        }
+        if !ended { i += 1; continue }
+        let .Some(Running { work, child, out, err, .. }) = running.try_remove(i) else { return }
+        try {
+            let end = child.close()?
+            s.finish(move work, ok(end), std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out)), said_wrong(move err, end))
+        } catch { e => s.finish(move work, false, "", io_message(e)) }
+        r.invalidate_all()
+    }
+}
+
+/// Takes what the child has printed so far, so a long answer cannot fill its pipe and stall it.
+/// Returns whether the child is done.
+fn pump(mut j: Running) -> bool {
+    drain_errors(mut j.child, mut j.err)
+    while !j.ended {
+        let n = try { j.child.read_stdout_within(mut j.out, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false
+            std.sys.IoError { .. } => return true
+        }
+        if n == 0 { j.ended = true }
+    }
+    try { j.child.try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+}
+
+/// Puts the native editor where the screen wants it, with the text of the file on screen.
+fn sync_editor(mut shown: Shown, s: State, r: ui.app.Runner<u8, Msg>) needs { ui.WindowHost, Native } {
+    let .Some(info) = r.window(1u8) else { return }
+    let .Some(top) = editor_top(s) else {
+        Native.place(FILE_TEXT, 0.0, 0.0, 0.0, 0.0, 0)
+        return
+    }
+    if shown.dark != .Some(s.dark) {
+        shown.dark = .Some(s.dark)
+        let c = Inks.of(s.dark)
+        Native.colors(FILE_TEXT, c.bg, c.text, c.accent, c.muted, if s.dark { 1 } else { 0 })
+    }
+    let want = s.text_at(s.at)
+    if !shown.ready || shown.at != s.at || shown.text != want {
+        shown.ready = Native.set_text(FILE_TEXT, std.bytes.of_str(want)) == 1
+        shown.at = s.at.clone()
+        shown.text = want
+    }
+    Native.place(FILE_TEXT, s.side_w(info.w), top + 1.0, info.w - s.side_w(info.w), info.h - top - 1.0 - editor_bottom(s), 1)
+}
+
+/// The same for the box where the person writes to Claude, which grows with its text. Returns
+/// whether its height changed, because the rest of the screen has to make room.
+fn sync_ask(mut asked: Shown, mut s: State, r: ui.app.Runner<u8, Msg>) -> bool needs { ui.WindowHost, Native } {
+    let .Some(info) = r.window(1u8) else { return false }
+    let .Some(first) = s.ask_rect(info.w, info.h) else {
+        Native.place(ASK_TEXT, 0.0, 0.0, 0.0, 0.0, 0)
+        s.focus_ask = false
+        return false
+    }
+    let .Some(i) = s.chat_at(s.at) else { return false }
+    if asked.dark != .Some(s.dark) {
+        asked.dark = .Some(s.dark)
+        let c = Inks.of(s.dark)
+        Native.colors(ASK_TEXT, c.raised, c.text, c.accent, c.muted, if s.dark { 1 } else { 0 })
+    }
+    if !asked.ready || asked.at != s.at || asked.text != s.chats[i].ask {
+        asked.ready = Native.set_text(ASK_TEXT, std.bytes.of_str(s.chats[i].ask)) == 1
+        asked.at = s.at.clone()
+        asked.text = s.chats[i].ask.clone()
+    }
+    let need = std.num.max<f32>(ASK_MIN, std.num.min<f32>(ASK_MAX, Native.tall(ASK_TEXT, first.w) + 2.0))
+    let grew = std.f32.abs(need - s.ask_h) > 0.5
+    if grew { s.ask_h = need }
+    let box = s.ask_rect(info.w, info.h) ?? first
+    Native.place(ASK_TEXT, box.x, box.y, box.w, box.h, 1)
+    if s.focus_ask { s.focus_ask = false; Native.focus(ASK_TEXT) }
+    grew
+}

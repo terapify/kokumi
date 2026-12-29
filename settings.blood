@@ -1,0 +1,176 @@
+/// What the person chose, in `config.json`. The settings screen changes one thing at a time and
+/// always starts from the file, so a change made by hand is never lost.
+namespace kokumi
+
+@derive(std.Json, Eq)
+pub struct Config {
+    pub roots: Vec<str> = []
+    pub globals: str = ""
+    /// Repos left out of the list, by path.
+    pub hidden: Vec<str> = []
+    /// Asks GitHub for the latest version on start and every 15 minutes.
+    pub fetch: bool = true
+    /// Lets an audit use `ANTHROPIC_API_KEY` instead of the Claude Code session.
+    pub audit_with_api_key: bool = false
+    /// What answers: an alias such as `opus`, or a full name. Empty leaves it to Claude Code.
+    pub model: str = ""
+    /// How much it thinks: one of `EFFORTS`, or empty.
+    pub effort: str = ""
+}
+
+/// The models a person can pick, by the alias that always means the latest one.
+pub const MODELS: [str; 4] = ["fable", "opus", "sonnet", "haiku"]
+pub const EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+pub fn one_of(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+/// What to add to the command of Claude Code. A value that it would take for an option is left out.
+pub fn Config.model_flags(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    if !c.model.trim().is_empty() && !c.model.trim().starts_with("-") { out.push("--model"); out.push(c.model.trim().clone()) }
+    if one_of(EFFORTS, c.effort) { out.push("--effort"); out.push(c.effort.clone()) }
+    out
+}
+
+/// A model the way people say it: `claude-opus-5-6` is Opus 5.6, and `opus` is Opus.
+pub fn model_name(id: str) -> str {
+    let plain = id.split("[")[0].clone()
+    let parts = (if plain.starts_with("claude-") { plain[7..plain.len()].clone() } else { plain.clone() }).split("-")
+    if !one_of(MODELS, parts[0]) { return id.clone() }
+    let first = parts[0].clone()
+    // A long number is the date of that version.
+    let version = [parts[i].clone() for i in 1..parts.len() if parts[i].len() < 3]
+    let name = "${std.text.upper(first[0..1])}${first[1..first.len()]}"
+    if version.is_empty() { name } else { "$name ${std.text.join(version, ".")}" }
+}
+
+pub fn effort_name(e: str) -> str {
+    match e { "low" => "Bajo", "medium" => "Medio", "high" => "Alto", "xhigh" => "Muy alto", "max" => "Máximo", _ => "Predeterminado" }
+}
+
+/// One change from the settings screen.
+@derive(Eq)
+pub enum Tweak {
+    AddRoot { path: str }
+    DropRoot { path: str }
+    Globals { path: str }
+    Hide { path: str, on: bool }
+    Fetch { on: bool }
+    ApiKey { on: bool }
+    Model { name: str }
+    Effort { level: str }
+}
+
+pub fn config_path(t: Tools) -> str { "${t.support}/config.json" }
+
+/// The text of the file, or an empty object when there is none.
+fn config_text(t: Tools) -> str needs { std.sys.Fs } fails { Oops } {
+    let path = config_path(t)
+    if read_file(path) is .Some(text) { return text }
+    if exists(path) { fail oops("No pude leer $path.") }
+    "{}"
+}
+
+fn bad_config(t: Tools) -> Oops { oops("No entendí ${config_path(t)}. Corrígelo o bórralo para empezar de nuevo.") }
+
+/// The file as it is, without the values Kokumi fills in.
+fn raw_config(t: Tools) -> Config needs { std.sys.Fs } fails { Oops } {
+    let text = config_text(t)?
+    try { std.json.decode<Config>(text)? } catch { std.json.Bad { .. } => fail bad_config(t) }
+}
+
+/// `text` with the settings of `c`. Keys that this version does not know stay as they are.
+fn with_config(t: Tools, text: str, c: Config) -> std.json.Value fails { Oops } {
+    let old = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail bad_config(t) }
+    let new = try { std.json.Value.parse(std.json.encode(c))? } catch { std.json.Bad { .. } => fail bad_config(t) }
+    let .Object { keys: known, values: fresh } = new else { fail bad_config(t) }
+    let .Object { keys: had, values: kept } = old else { fail bad_config(t) }
+    let parts: Vec<str> = []
+    for i in 0..known.len() { parts.push("${std.json.encode(known[i])}:${fresh[i].encode()}") }
+    for i in 0..had.len() { if new.get_view(had[i]).is_none() { parts.push("${std.json.encode(had[i])}:${kept[i].encode()}") } }
+    try { std.json.Value.parse("{${std.text.join(parts, ",")}}")? } catch { std.json.Bad { .. } => fail bad_config(t) }
+}
+
+pub fn read_config(t: Tools) -> Config needs { std.sys.Fs } fails { Oops } {
+    let c = raw_config(t)?
+    if c.roots.is_empty() { c.roots = usual_roots(t) }
+    if c.globals.is_empty() { c.globals = "${t.home}/Developer/agent-globals" }
+    c.globals = from_home(t, c.globals)
+    c.roots = [from_home(t, p) for p in c.roots]
+    c.hidden = [from_home(t, p) for p in c.hidden]
+    if !c.globals.starts_with("/") { fail oops("En ${config_path(t)}, globals debe ser una ruta completa o empezar con ~/.") }
+    c
+}
+
+/// Where people keep their repos, when they have not said.
+fn usual_roots(t: Tools) -> Vec<str> needs { std.sys.Fs } {
+    [ "${t.home}/$dir" for dir in ["Developer", "Projects", "Code", "src", "Documents"] if is_dir("${t.home}/$dir")]
+}
+
+/// A path as people write it, with `~/` for the home folder.
+fn from_home(t: Tools, path: str) -> str {
+    let p = if path.starts_with("~/") { "${t.home}${path[1..path.len()]}" } else { path.clone() }
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+/// The other way around: how a path is written in the file and on screen.
+pub fn to_home(home: str, path: str) -> str {
+    if !home.is_empty() && path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+/// A folder the person chose, or the one a link leads to.
+fn chosen_folder(path: str) -> str needs { std.sys.Fs } fails { Oops } {
+    if is_dir(path) { return path.clone() }
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    if !is_dir(real) { fail oops("No encontré la carpeta $path.") }
+    real
+}
+
+/// Refuses a folder that cannot hold the globals. Kokumi commits and pushes there, so a repo made for
+/// something else would end up with the person's own instructions.
+fn check_globals_folder(t: Tools, now: str, dir: str) needs { std.sys.Fs } fails { Oops } {
+    if same_file(now, dir) { return }
+    for p in places(t) { if resolves(p.live) && is_linked(p.live, "$now/${p.path}") { fail oops("Tus globales viven en ${to_home(t.home, now)}. Para cambiarlos de lugar, mueve esa carpeta en Finder y después elígela aquí.") } }
+    if is_dir("$dir/.git") {
+        if !is_globals_repo(dir) { fail oops("${to_home(t.home, dir)} es un repo de otra cosa: no tiene claude/CLAUDE.md ni codex/AGENTS.md. Elige tu repo de globales o una carpeta vacía.") }
+    } else if !folder_is_empty(dir) { fail oops("${to_home(t.home, dir)} no está vacía. Elige una carpeta vacía o tu repo de globales.") }
+}
+
+/// Makes one change in `config.json` and returns everything as it is now.
+pub fn tweak_config(t: Tools, tw: Tweak) -> Config needs { std.sys.Fs } fails { Oops } {
+    let text = config_text(t)?
+    let c = raw_config(t)?
+    match tw {
+        .AddRoot { path: chosen } => {
+            let path = chosen_folder(chosen)?
+            if c.roots.is_empty() { c.roots = [to_home(t.home, p) for p in usual_roots(t)] }
+            c.roots.retain { p => from_home(t, p) != from_home(t, path) }
+            c.roots.push(to_home(t.home, from_home(t, path)))
+        }
+        .DropRoot { path } => {
+            if c.roots.is_empty() { c.roots = [to_home(t.home, p) for p in usual_roots(t)] }
+            c.roots.retain { p => from_home(t, p) != path }
+            // An empty list means "the usual folders", so taking out the last one would bring them back.
+            if c.roots.is_empty() { fail oops("Deja al menos una carpeta. Agrega otra antes de quitar esta.") }
+        }
+        .Globals { path: chosen } => {
+            let path = chosen_folder(chosen)?
+            check_globals_folder(t, read_config(t)?.globals, path)?
+            c.globals = to_home(t.home, from_home(t, path))
+        }
+        .Hide { path, on } => {
+            c.hidden.retain { p => from_home(t, p) != path }
+            if on { c.hidden.push(to_home(t.home, path)) }
+        }
+        .Fetch { on } => c.fetch = on
+        .ApiKey { on } => c.audit_with_api_key = on
+        .Model { name } => c.model = name.clone()
+        .Effort { level } => c.effort = level.clone()
+    }
+    save_file(config_path(t), "${std.json.encode_pretty(with_config(t, text, c)?)}\n")?
+    read_config(t)?
+}

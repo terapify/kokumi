@@ -1,0 +1,385 @@
+/// Clicks and answers against the state alone, without a window.
+namespace kokumi
+
+fn file(path: str, text: str) -> Doc { Doc { path: path.clone(), oid: "oid-$path", text: text.clone() } }
+
+fn loaded() -> State {
+    let web = Repo { root: "/web", name: "web", base: "origin/main", branch: "main", current: "main", slug: "acme/web", has_remote: true, docs: [file("CLAUDE.md", "uno\n")] }
+    let local = Repo { root: "/local", name: "local", base: "HEAD", branch: "main", docs: [file("CLAUDE.md", "viejo\n")] }
+    let g = Globals { dir: "/g", ready: true, docs: [GlobalDoc { live: "/h/.claude/CLAUDE.md", path: "claude/CLAUDE.md", state: .Linked, text: "global\n" }] }
+    State { snap: Snapshot { repos: [web, local], globals: g, guide: "guía" }, loaded: true, auto_fetch: false }
+}
+
+fn at(root: str, path: str) -> Target { Target { root: root.clone(), path: path.clone() } }
+
+test "an edit becomes a draft, and typing the original back removes it" {
+    let s = loaded()
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.write(at("/web", "CLAUDE.md"), "dos\n")
+    assert s.changes("/web").len() == 1 && s.changes("/web")[0].oid == "oid-CLAUDE.md"
+    assert s.text_at(at("/web", "CLAUDE.md")) == "dos\n"
+    s.write(at("/web", "CLAUDE.md"), "uno\n")
+    assert s.drafts.is_empty()
+}
+
+test "publishing sends every draft of the repo and keeps what was typed meanwhile" {
+    let s = loaded()
+    s.on(.Unify { root: "/web" })
+    assert s.changes("/web").len() == 2 && s.text_at(at("/web", "AGENTS.md")) == "uno\n"
+    s.on(.AskPublish)
+    assert s.dialog is .Publish && !s.title.is_empty()
+    s.on(.Direct)
+    assert !s.direct
+    let protect = s.jobs.pop()?
+    s.finish(protect.work, true, "\"Open\"", "")
+    s.on(.Direct)
+    assert s.direct
+    s.on(.Direct)
+    s.on(.Publish)
+    s.on(.Publish)
+    assert s.jobs.len() == 1
+    let job = s.jobs.pop()?
+    let req = std.json.decode<PublishRequest>(job.input)?
+    assert req.changes.len() == 2 && !req.direct
+    s.write(at("/web", "AGENTS.md"), "más\n")
+    s.finish(job.work, true, std.json.encode(Published { commit: "c", branch: "b", url: "https://github.com/acme/web/pull/1" }), "")
+    assert s.dialog is .None && s.pulls.len() == 2
+    assert s.drafts.len() == 1 && s.drafts[0].text == "más\n"
+}
+
+test "a failed job keeps the draft and says why" {
+    let s = loaded()
+    s.on(.Go { at: at("/local", "CLAUDE.md") })
+    s.write(at("/local", "CLAUDE.md"), "nuevo\n")
+    s.on(.Command)
+    let job = s.jobs.pop()?
+    assert job.args == ["save"]
+    let req = std.json.decode<SaveRequest>(job.input)?
+    assert req.path == "/local/CLAUDE.md" && req.was == "viejo\n" && !req.global
+    s.finish(job.work, false, "", "disco lleno")
+    let .Some(t) = s.toast else { return }
+    assert t.text == "disco lleno" && s.drafts.len() == 1 && !s.saving
+}
+
+test "a file that changes under a draft is stale until the person decides" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.write(here, "mío\n")
+    let snap = s.snap.clone()
+    snap.repos[0].docs[0].text = "de otra persona\n"
+    snap.repos[0].docs[0].oid = "nuevo"
+    s.finish(.Scan { fetch: true, turn: s.turn }, true, std.json.encode(snap), "")
+    assert s.is_stale(here)
+    s.on(.KeepMine)
+    assert !s.is_stale(here) && s.changes("/web")[0].oid == "nuevo"
+    snap.repos[0].docs[0].text = "mío\n"
+    s.finish(.Scan { fetch: true, turn: s.turn }, true, std.json.encode(snap), "")
+    assert s.drafts.is_empty()
+}
+
+/// The answer of Claude Code to one question, as its last line.
+fn answer_line(a: Audit) -> str { "{\"type\":\"result\",\"is_error\":false,\"structured_output\":${std.json.encode(a)}}" }
+
+fn say(mut s: State, at: Target, line: str) { s.hear(at, std.bytes.of_str(line)) }
+
+/// The message a question put on the wire, for a process that is open and for a new one.
+fn sent(mut s: State) -> (str, str) {
+    let out = ("", "")
+    for w in std.mem.take(mut s.wires) { if w is .Say { line, whole, .. } { out = (line.clone(), whole.clone()) } }
+    out
+}
+
+test "an audit proposes and never writes on its own" {
+    let s = loaded()
+    let here = at("", "claude/CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    s.on(.RunAudit)
+    assert s.wires.len() == 1 && s.tab is .Audit && s.is_busy()
+    let (line, whole) = sent(mut s)
+    assert line == whole && line.contains("global") && line.ends_with("\n")
+    say(mut s, here, answer_line(Audit { summary: "ok", proposed: "mejor\n" }))
+    s.refresh_rows()
+    assert s.drafts.is_empty() && s.blocks.len() == 1 && !s.is_busy()
+    s.on(.UseProposal)
+    // The edit is on screen, next to the button that saves it, and can be undone from there.
+    assert s.text_at(here) == "mejor\n" && s.tab is .Diff && s.jobs.is_empty()
+    s.refresh_rows()
+    assert !s.rows.is_empty() && banner_of(s, Look.of(false)) is .Some(Banner { msg: .UndoProposal, .. })
+    s.on(.UndoProposal)
+    assert s.drafts.is_empty() && s.text_at(here) == "global\n" && s.tab is .Audit
+}
+
+test "a question carries the text only when the person changed it" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    let _ = sent(mut s)
+    say(mut s, here, answer_line(Audit { summary: "primera", proposed: "uno\ndos\n" }))
+    s.on(.Ask { text: "más corto" })
+    s.on(.Send)
+    let (line, whole) = sent(mut s)
+    assert line.contains("más corto") && !line.contains("<archivo")
+    assert whole.contains("primera") && whole.contains("dos") && whole.contains("más corto") && whole.contains("Cómo") == false
+    say(mut s, here, answer_line(Audit { summary: "segunda", proposed: "uno\n2\n" }))
+    // The person edits, so the next question says what the file has now.
+    s.write(here, "uno\nmío\n")
+    s.refresh_rows()
+    s.on(.UseProposal)
+    assert s.text_at(here) == "uno\nmío\n"
+    s.on(.AskAgain)
+    let (again, _) = sent(mut s)
+    assert again.contains("mío") && again.contains("<archivo")
+    say(mut s, here, answer_line(Audit { summary: "tercera", proposed: "uno\nmío\n3\n" }))
+    s.on(.UseProposal)
+    assert s.text_at(here) == "uno\nmío\n3\n"
+}
+
+test "an edit made while Claude answers survives, and replacing it takes a second decision" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    s.write(here, "escrito mientras tanto\n")
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "de Claude\n" }))
+    s.on(.UseProposal)
+    assert s.text_at(here) == "escrito mientras tanto\n" && s.moved(here)
+    s.on(.UseAnyway)
+    assert s.text_at(here) == "de Claude\n"
+    s.on(.UndoProposal)
+    assert s.text_at(here) == "escrito mientras tanto\n"
+}
+
+test "a stopped, broken or closed answer keeps the last proposal" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "bueno\n" }))
+    let good: Option<str> = .Some("bueno\n")
+    for how in 0..4 {
+        s.on(.Ask { text: "otra" })
+        s.on(.Send)
+        let _ = sent(mut s)
+        match how {
+            0 => {
+                s.on(.StopAudit)
+                assert s.wires.len() == 1
+                // What was already on its way when the person stopped it.
+                say(mut s, here, answer_line(Audit { summary: "tarde", proposed: "tarde\n" }))
+            }
+            1 => say(mut s, here, "{\"type\":\"result\",\"is_error\":true,\"result\":\"Usage limit reached\"}")
+            2 => s.hung_up(here, "")
+            _ => say(mut s, here, "{\"type\":\"result\",\"is_error\":false}")
+        }
+        let c = s.chats[0]
+        assert !c.busy && !c.turns[c.turns.len() - 1].error.is_empty() && c.proposed == good
+    }
+    s.on(.Retry)
+    assert s.chats[0].busy && s.chats[0].turns[s.chats[0].turns.len() - 1].ask == "otra"
+}
+
+test "two files are audited at the same time without mixing" {
+    let s = loaded()
+    let one = at("/web", "CLAUDE.md")
+    let two = at("/local", "CLAUDE.md")
+    for a in [one.clone(), two.clone()] { s.on(.Go { at: a.clone() }); s.on(.RunAudit) }
+    say(mut s, two, answer_line(Audit { summary: "dos", proposed: "2\n" }))
+    say(mut s, one, answer_line(Audit { summary: "uno", proposed: "1\n" }))
+    assert s.chats[0].proposed == .Some("1\n") && s.chats[1].proposed == .Some("2\n")
+    let .Some(t) = s.toast else { assert false; return }
+    assert t.text.contains("CLAUDE.md")
+}
+
+test "a diff numbers both sides and marks the gaps" {
+    let a = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+    let rows = diff_rows(a, "1\n2\n3\n4\n5\n6\nsiete\n8\n9\n")
+    assert rows[0].kind is .Gap && rows[1].a == 4 && rows[1].text == "4"
+    assert rows[4] == Row { kind: .Removed, a: 7, text: "7" }
+    assert rows[5] == Row { kind: .Added, b: 7, text: "siete" }
+    assert rows.len() == 8 && diff_rows(a, a).is_empty()
+}
+
+fn react(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.on(move m)
+    cmds
+}
+
+test "the title of a pull request can be clicked and typed into" {
+    let s = loaded()
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.write(at("/web", "CLAUDE.md"), "dos\n")
+    let w = ui.Scene.open<Msg>(4096, 1180.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    ui.dispatch_with(mut w, mut s, .AskPublish, draw, react)
+    let _ = w.step_with(s, mut sh, text, draw)
+    let title = title_field(false)
+    let .Some(i) = w.slab.shown.find(title) else { assert false; return }
+    let r = w.slab.shown.presented[i]
+    w.input_with(mut s, ui.Input.Down { x: r.x + 30.0, y: r.y + r.h / 2.0 }, draw, react)
+    w.input_with(mut s, ui.Input.Up { x: r.x + 30.0, y: r.y + r.h / 2.0 }, draw, react)
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'x' } }, draw, react)
+    assert s.title.len() == "xActualiza CLAUDE.md".len() && s.title.contains("x")
+    // Opening the dialog puts the caret at the end of the title, ready to type.
+    w.input_with(mut s, ui.Input.Focus { id: title }, draw, react)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'y' } }, draw, react)
+    assert s.title.contains("y")
+}
+
+test "a click on a finding opens it and brings its change into view" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    let old = ""
+    let new = ""
+    for i in 0..120 { old.push("línea $i\n"); new.push(if i % 10 == 5 { "cambio $i\n" } else { "línea $i\n" }) }
+    s.snap.repos[0].docs[0].text = old
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    let findings = [Finding { severity: "high", title: "Hallazgo $i", detail: "detalle", quote: "línea ${i * 10 + 5}\n" } for i in 0u64..12]
+    say(mut s, here, answer_line(Audit { summary: "resumen", proposed: new, findings }))
+    s.wires.clear()
+    s.refresh_rows()
+    assert s.links.len() == 12 && s.links[9] == [9]
+    let w = ui.Scene.open<Msg>(16384, 1180.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    s.on(.PickFinding { ix: 9 })
+    assert s.reveal == .Some(9)
+    let .Some(row) = s.rows.find_index { r => r.kind is .Head && r.block == 10 } else { assert false; return }
+    let .Some(area) = w.rect_of(review_area()) else { assert false; return }
+    let .Some(before) = w.rect_of(review_area().index(row)) else { assert false; return }
+    assert before.y > area.y + area.h
+    let .Some(range) = w.scroll_range_of(review_area()) else { assert false; return }
+    assert w.eph.scroll_by(review_area(), before.y - area.y - 8.0, range.most, w.now_ns)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, draw)
+    let .Some(after) = w.rect_of(review_area().index(row)) else { assert false; return }
+    assert after.y >= area.y && after.y < area.y + area.h
+    assert w.scroll_range_of(thread_area()).is_some()
+
+    // The box and the title are two targets: marking a finding as done does not open it.
+    let card = thread_area().index(0).child("findings").index(1)
+    let .Some(box) = w.rect_of(card.child("done")) else { assert false; return }
+    let .Some(title) = w.rect_of(card.child("body").child("head")) else { assert false; return }
+    s.on(.PickFinding { ix: 9 })
+    assert s.chats[0].picked.is_none()
+    for r in [box, title] {
+        w.input_with(mut s, ui.Input.Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, draw, react)
+        w.input_with(mut s, ui.Input.Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, draw, react)
+        if r == box { assert s.chats[0].turns[0].done == [1] && s.chats[0].picked.is_none() }
+    }
+    assert s.chats[0].turns[0].done == [1] && s.chats[0].picked == .Some(1)
+}
+
+test "the edges of the columns can be dragged, and hiding the sidebar gives its room away" {
+    let s = loaded()
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.on(.RunAudit)
+    let w = ui.Scene.open<Msg>(16384, 1180.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    let .Some(side) = w.rect_of(side_grip()) else { assert false; return }
+    let .Some(talk) = w.rect_of(talk_grip()) else { assert false; return }
+    assert side.x + side.w == s.panes.side && talk.x == s.side_w(1180.0) + s.talk_w(1180.0)
+    let was = s.talk_w(1180.0)
+    s.dirty = false
+    for (r, dx) in [(side, 40.0f32), (talk, 30.0f32)] {
+        w.input_with(mut s, ui.Input.Down { x: r.x + 4.0, y: 300.0 }, draw, react)
+        w.input_with(mut s, ui.Input.Move { x: r.x + 4.0 + dx, y: 310.0 }, draw, react)
+        assert s.dragging.is_some()
+        w.input_with(mut s, ui.Input.Up { x: r.x + 4.0 + dx, y: 310.0 }, draw, react)
+        assert s.dragging.is_none() && s.dirty
+        let _ = w.step_with(s, mut sh, text, draw)
+        if dx == 40.0 { s.on(.Resize { column: .Side, to: 256.0, end: true }); w.invalidate(); let _ = w.step_with(s, mut sh, text, draw) }
+    }
+    assert std.f32.abs(s.talk_w(1180.0) - was - 30.0) < 0.01
+    // No window is so narrow that the proposal disappears, whatever was dragged.
+    s.on(.Resize { column: .Talk, to: 5000.0, end: true })
+    s.on(.Resize { column: .Side, to: 5000.0, end: true })
+    assert s.side_w(860.0) + s.talk_w(860.0) <= 860.0 - 340.0 && s.talk_w(1180.0) + s.side_w(1180.0) <= 1180.0 - 340.0
+    s.on(.ToggleSide)
+    assert s.side_w(1180.0) == 0.0
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert w.rect_of(side_grip()).is_none()
+    let .Some(box) = s.ask_rect(1180.0, 760.0) else { assert false; return }
+    let .Some(area) = w.rect_of(thread_area()) else { assert false; return }
+    assert area.x == 0.0 && box.x > 0.0 && box.y > area.y + area.h && box.y + box.h < 760.0
+    for page in 0..2 { s.on(if page == 0 { .OpenSettings } else { .OpenHistory { of: .None } }); assert s.ask_rect(1180.0, 760.0).is_none() && editor_top(s).is_none() }
+}
+
+test "a proposal ends its lines the way the file does" {
+    assert ending_like("a\nb", "x\ny\n") == "a\nb\n"
+    assert ending_like("a\nb\n", "x\ny") == "a\nb"
+    assert ending_like("a\nb\n", "x\r\ny\r\n") == "a\r\nb\r\n"
+    assert ending_like("a\r\nb", "x\r\ny") == "a\r\nb"
+    assert ending_like("a\n", "") == "a\n" && ending_like("a", "") == "a"
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    say(mut s, here, answer_line(Audit { summary: "bien", proposed: "uno" }))
+    s.refresh_rows()
+    assert s.rows.is_empty() && s.blocks.is_empty()
+}
+
+test "undoing brings back the proposal that was used, with what was left out" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.snap.repos[0].docs[0].text = "a\nb\nc\nd\ne\nf\ng\nh\ni\n"
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    say(mut s, here, answer_line(Audit { summary: "uno", proposed: "A\nb\nc\nd\ne\nf\ng\nh\nI\n" }))
+    let _ = sent(mut s)
+    // The next answer only talks.
+    s.on(.Ask { text: "¿por qué?" })
+    s.on(.Send)
+    say(mut s, here, answer_line(Audit { summary: "por eso", proposed: "" }))
+    s.on(.Keep { block: 0 })
+    s.on(.UseProposal)
+    assert s.reading(here) == "a\nb\nc\nd\ne\nf\ng\nh\nI\n"
+    s.on(.UndoProposal)
+    assert s.reading(here) == "a\nb\nc\nd\ne\nf\ng\nh\ni\n" && !s.moved(here)
+    assert s.chats[0].proposed == .Some("A\nb\nc\nd\ne\nf\ng\nh\nI\n") && s.chats[0].off == [0]
+    // Used over an edit, undoing gives the edit back and the warning with it.
+    s.write(here, "mío\n")
+    s.on(.UseAnyway)
+    s.on(.UndoProposal)
+    assert s.reading(here) == "mío\n" && s.moved(here) && s.chats[0].off == [0]
+}
+
+test "a change that did not fit on screen is not used" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    let old = ""
+    let new = ""
+    for i in 0..2000 { old.push("línea $i\n"); new.push(if i % 10 == 5 { "cambio $i\n" } else { "línea $i\n" }) }
+    s.snap.repos[0].docs[0].text = old
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    say(mut s, here, answer_line(Audit { summary: "largo", proposed: new }))
+    s.refresh_rows()
+    let seen = headings(s.rows)
+    assert s.blocks.len() == 200 && seen > 0 && seen < 200
+    s.on(.UseProposal)
+    let text = s.reading(here)
+    assert text.contains("cambio 5\n") && text.contains("cambio ${(seen - 1) * 10 + 5}\n")
+    assert !text.contains("cambio ${seen * 10 + 5}\n") && text.contains("línea 1995\n")
+    // The review goes on showing what was used, and only that.
+    s.on(.Show { tab: .Audit })
+    s.refresh_rows()
+    assert s.blocks.len() == seen
+    s.on(.UndoProposal)
+    s.refresh_rows()
+    assert headings(s.rows) == seen && s.blocks.len() == 200
+}

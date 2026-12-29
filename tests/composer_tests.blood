@@ -1,0 +1,114 @@
+/// The box where the person writes, the model that answers, and the notices of long jobs.
+namespace kokumi
+
+test "a model is called the way people say it" {
+    assert model_name("opus") == "Opus" && model_name("claude-opus-5-6") == "Opus 5.6"
+    assert model_name("claude-haiku-5-5-20260101") == "Haiku 5.5" && model_name("claude-sonnet-5-6[1m]") == "Sonnet 5.6"
+    assert model_name("mi-modelo") == "mi-modelo" && model_name("") == ""
+}
+
+test "the model and the effort reach the command, before what takes every word after it" {
+    let t = Tools { home: "/h", support: "/h/s", path: "", claude: "/bin/claude" }
+    assert Config {}.model_flags().is_empty()
+    let c = Config { model: "opus", effort: "xhigh" }
+    for reach in [Reach { dirs: ["/web"] }, Reach { full: true, dirs: ["/web"] }] {
+        let line = std.text.join(claude_command(t, "", reach, false, c.model_flags()), " ")
+        assert line.split("--add-dir")[0].contains("--model opus --effort xhigh")
+    }
+    // Neither an option of Claude Code nor an effort it would refuse.
+    assert Config { model: "--dangerously-skip-permissions", effort: "mucho" }.model_flags().is_empty()
+}
+
+test "the choice of model is written down, and the rest of the file stays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support; printf '{\"nota\":\"mia\"}' > support/config.json", l.t.home)?
+        assert read_config(l.t)?.model.is_empty()
+        let _ = tweak_config(l.t, .Model { name: "sonnet" })?
+        let c = tweak_config(l.t, .Effort { level: "low" })?
+        assert c.model == "sonnet" && c.effort == "low" && (read_file("${l.t.support}/config.json") ?? "").contains("mia")
+        assert tweak_config(l.t, .Model { name: "" })?.model_flags() == ["--effort", "low"]
+    }
+}
+
+test "the list of models opens over the conversation and closes with anything else" {
+    let s = with_claude()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.Show { tab: .Audit })
+    assert model_label(s, s.chats[0]) == "Predeterminado"
+    s.on(.Toggle { menu: .Models })
+    // The native text would cover what is drawn there.
+    assert s.menu is .Models && s.ask_rect(1180.0, 760.0).is_none()
+    s.on(.Set { tweak: .Model { name: "opus" } })
+    s.on(.Tick)
+    assert s.menu is .Models && s.tweaks.len() == 1
+    s.config = Config { model: "opus", effort: "high" }
+    assert model_label(s, s.chats[0]) == "Opus · Alto"
+    s.on(.OpenSettings)
+    assert s.menu is .None
+    // Once Claude Code says which one answered, that is the name. Another choice forgets it.
+    s.on(.Go { at: here.clone() })
+    s.on(.Ask { text: "hola" })
+    s.on(.Send)
+    say(mut s, here, "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-opus-5-6\"}")
+    assert model_label(s, s.chats[0]) == "Opus 5.6 · Alto"
+    s.on(.Set { tweak: .Model { name: "" } })
+    s.config = Config { effort: "high" }
+    assert model_label(s, s.chats[0]) == "Esfuerzo alto"
+    // The process of the last question may say its name after the person chose another one.
+    say(mut s, here, "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-opus-5-6\"}")
+    assert model_label(s, s.chats[0]) == "Esfuerzo alto"
+}
+
+test "the native text goes exactly where the box is drawn" {
+    let s = with_claude()
+    for here in [at("/web", "CLAUDE.md"), at("", "claude/CLAUDE.md")] {
+        s.on(.Go { at: here.clone() })
+        s.on(.Show { tab: .Audit })
+        for size in [(1180.0f32, 760.0f32), (860.0f32, 520.0f32)] {
+            for full in [false, true] {
+                let .Some(i) = s.chat_at(here) else { assert false; return }
+                s.chats[i].full = full
+                s.ask_h = if full { ASK_MAX } else { ASK_MIN }
+                let w = ui.Scene.open<Msg>(16384, size.0, size.1)
+                w.prefer(.Instant)
+                let sh = ui.Window.headless(.Dark)
+                let text = ui.OutlineText {}
+                let _ = w.step_with(s, mut sh, text, draw)
+                let .Some(ask) = s.ask_rect(size.0, size.1) else { assert false; return }
+                let .Some(drawn) = w.rect_of(audit_area().child("talk").child("compose").child("box").child("ask")) else { assert false; return }
+                assert std.f32.abs(ask.x - drawn.x) < 1.1 && std.f32.abs(ask.y - drawn.y) < 1.1
+                assert std.f32.abs(ask.w - drawn.w) < 2.1 && std.f32.abs(ask.h - drawn.h) < 1.1
+            }
+        }
+    }
+}
+
+test "a long job shows its steps until the answer, which opens GitHub" {
+    assert step_of("") == 0 && step_of("algo\nkokumi: paso 2/4: x\nkokumi: paso 3/4: y\nmás") == 3
+    assert without_steps("kokumi: paso 2/4: x\nfatal: no") == "fatal: no"
+    let s = loaded()
+    s.home = "/Users/x"
+    s.on(.Adopt { github: true })
+    let .Some(t) = s.job.clone() else { assert false; return }
+    assert t.tone is .Busy && t.steps.len() == 4 && t.done == 0
+    // Another notice does not take its place.
+    s.say(.Good, "Claude terminó.")
+    assert s.advance(3) && !s.advance(3) && !s.advance(2) && !s.advance(9)
+    assert (s.job.clone() ?? t).done == 2 && s.toast.is_some()
+    let url = "https://github.com/acme/agent-globals"
+    s.finish(.Setup, true, std.json.encode(Said { message: "Listo. Tus globales viven en /Users/x/Developer/agent-globals.", url: url.clone() }), "")
+    let .Some(end) = s.toast.clone() else { assert false; return }
+    assert end.tone is .Good && end.url == url && end.text.contains(" ~/Developer/agent-globals.") && !s.saving && s.job.is_none()
+    // A late step does not bring the notice back.
+    assert !s.advance(4)
+    s.on(.Open { url })
+    assert s.toast.is_none()
+    s.on(.Adopt { github: false })
+    s.finish(.Setup, false, "", "fatal: no")
+    let .Some(bad) = s.toast.clone() else { assert false; return }
+    assert bad.tone is .Bad && bad.text == "fatal: no"
+}

@@ -1,0 +1,219 @@
+/// Who reads each instruction file, and the problems Kokumi can see without asking a model.
+namespace kokumi
+
+/// Claude Code asks for shorter files past this many lines, and warns past this many characters.
+pub const CLAUDE_LINES: u64 = 200
+pub const CLAUDE_CHARS: u64 = 40_000
+/// Codex stops reading project instructions here, all files together.
+pub const CODEX_BYTES: u64 = 32 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum Reads { Yes, No }
+
+@derive(Copy, Eq, Show)
+pub enum Level { Info, Warn, Bad }
+
+@derive(Eq)
+pub struct Notice {
+    pub level: Level
+    pub title: str
+    pub detail: str
+    pub path: str = ""
+}
+
+fn notice(level: Level, path: str, title: str, detail: str) -> Notice {
+    Notice { level, path: path.clone(), title: title.clone(), detail: detail.clone() }
+}
+
+/// The `@path` imports in `text`, leaving out code, e-mails, package names and path aliases.
+pub fn imports(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let fenced = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced
+            continue
+        }
+        if fenced { continue }
+        let code = false
+        let b: [u8] = line
+        loop (i: u64 = 0) {
+            if i >= b.len() { break }
+            if b[i] == '`' { code = !code }
+            let starts = b[i] == '@' && !code && (i == 0 || b[i - 1] == ' ' || b[i - 1] == '\t' || b[i - 1] == '(')
+            if !starts { continue(i + 1) }
+            let end = i + 1
+            while end < b.len() && !ends_import(b[end]) { end += 1 }
+            while end > i + 1 && (b[end - 1] == '.' || b[end - 1] == ':') { end -= 1 }
+            let path = line[i + 1..end].clone()
+            if is_import(path) && !found.contains(path) { found.push(move path) }
+            continue(end)
+        }
+    }
+    found
+}
+
+fn ends_import(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == ',' || c == ';' || c == ')' || c == '`' || c == '"' || c == '\'' || c == '*' || c == '\r'
+}
+
+fn is_import(path: str) -> bool {
+    if path.starts_with("/") && !path.ends_with(".md") { return false }
+    path.ends_with(".md") || path.starts_with("./") || path.starts_with("../") || path.starts_with("~/")
+}
+
+/// Joins an import to the folder of the file that names it.
+pub fn import_target(from: str, path: str) -> str {
+    let dir = dir_name(from)
+    std.path.normalize(if dir.is_empty() { path.clone() } else { "$dir/$path" })
+}
+
+pub fn Repo.doc(r: Repo, path: str) -> Option<view Doc> {
+    for i in 0..r.docs.len() {
+        if r.docs[i].path == path { return .Some(r.docs[i]) }
+    }
+    .None
+}
+
+/// What the file says after following a link inside the repo.
+pub fn Repo.text_of(r: Repo, d: Doc) -> str {
+    if d.link.is_empty() { return d.text.clone() }
+    if r.doc(import_target(d.path, d.link)) is .Some(target) { target.text.clone() } else { "" }
+}
+
+/// Whether the file exists on the branch, so agents that clone the repo can load it.
+fn Doc.published(d: Doc) -> bool { !d.oid.is_empty() }
+
+fn claude_names(dir: str) -> [str; 2] {
+    if dir.is_empty() { ["CLAUDE.md", ".claude/CLAUDE.md"] } else { ["$dir/CLAUDE.md", "$dir/.claude/CLAUDE.md"] }
+}
+
+fn has_doc(r: Repo, path: str) -> bool {
+    if r.doc(path) is .Some(d) { d.published() || !r.has_remote } else { false }
+}
+
+/// Claude Code reads CLAUDE.md. It reads AGENTS.md when a CLAUDE.md imports or links to it, or when
+/// there is no CLAUDE.md in that folder or above it.
+pub fn claude_reads(r: Repo, d: Doc) -> Reads {
+    if base_name(d.path) == "CLAUDE.md" { return .Yes }
+    let dir = dir_name(d.path)
+    let blocked = false
+    while true {
+        for name in claude_names(dir) {
+            if !has_doc(r, name) { continue }
+            blocked = true
+            if r.doc(name) is .Some(c) {
+                if !c.link.is_empty() && import_target(c.path, c.link) == d.path { return .Yes }
+                for i in imports(c.text) {
+                    if import_target(c.path, i) == d.path { return .Yes }
+                }
+            }
+        }
+        if dir.is_empty() { break }
+        dir = dir_name(dir)
+    }
+    if blocked { .No } else { .Yes }
+}
+
+/// Codex reads AGENTS.md and nothing else by default.
+pub fn codex_reads(d: Doc) -> Reads {
+    if base_name(d.path) == "AGENTS.md" { .Yes } else { .No }
+}
+
+/// The problems in one repo, worst first.
+pub fn check_repo(r: Repo) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    if !r.problem.is_empty() { out.push(notice(.Bad, "", "No pude leer el repo", r.problem)) }
+    if !r.fetch_error.is_empty() { out.push(notice(.Warn, "", "No pude traer lo último de GitHub", "Ves la última copia local. ${r.fetch_error}")) }
+    let codex_total: u64 = 0
+    for d in r.docs {
+        let name = d.path
+        if !d.problem.is_empty() { out.push(notice(.Bad, name, "No se puede editar aquí", d.problem)) }
+        match d.drift {
+            .Same => ()
+            .Edited => out.push(notice(.Warn, name, "Cambios locales sin commit", "El archivo en tu disco tiene cambios que no están en ${r.branch}. Tus agentes locales ya los leen; los de los demás no."))
+            .OtherBranch => out.push(notice(.Info, name, "Tu disco tiene otra versión", if r.current == r.branch { "Tu copia de ${r.branch} no es igual a la de GitHub. Falta un pull o un push." } else { "Tienes abierta la rama ${r.current}, y su versión es distinta a la de ${r.branch}." }))
+            .NotOnDisk => out.push(notice(.Info, name, "Está en ${r.branch} y no en tu disco", if r.current == r.branch { "Tu copia de ${r.branch} está atrasada. Haz pull para que tus agentes locales lo lean." } else { "La rama ${r.current} no tiene este archivo, así que tus agentes locales no lo leen." }))
+            .OnlyOnDisk => {
+                let why = if d.ignored { "Git lo ignora, así que nunca llegará al repo." } else { "Nadie más lo tiene todavía." }
+                out.push(notice(.Warn, name, "Solo existe en tu disco", why))
+            }
+        }
+        for b in d.broken { out.push(notice(.Warn, name, "Import que no existe", "@$b no está en ${r.branch}, y Claude lo salta sin avisar.")) }
+        if d.link.is_empty() { check_size(mut out, name, if d.published() { d.text } else { d.local }) }
+        if base_name(name) == "AGENTS.md" && !name.contains("/") { codex_total += r.text_of(d).len() }
+    }
+    if codex_total > CODEX_BYTES {
+        out.push(notice(.Bad, "AGENTS.md", "Codex lo corta", "Codex lee hasta 32 KiB de instrucciones del proyecto y este archivo tiene ${codex_total / 1024} KiB."))
+    }
+    check_pair(r, mut out)
+    out.sort_by { (a: Notice, b: Notice) -> Ordering => rank(b.level).cmp(rank(a.level)) }
+    out
+}
+
+fn rank(l: Level) -> u64 { match l { .Info => 0, .Warn => 1, .Bad => 2 } }
+
+pub fn line_count(text: str) -> u64 {
+    if text.is_empty() { 0 } else { text.lines().len() }
+}
+
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { if c > 0 { n += 1 } }
+    n
+}
+
+/// Size and emptiness, the same for a repo and for the globals.
+fn check_size(mut out: Vec<Notice>, path: str, text: str) {
+    if text.trim().is_empty() {
+        out.push(notice(.Warn, path, "Está vacío", "El agente lo abre y no encuentra instrucciones."))
+        return
+    }
+    if base_name(path) != "CLAUDE.md" { return }
+    let lines = line_count(text)
+    let chars = char_count(text)
+    if chars > CLAUDE_CHARS {
+        out.push(notice(.Bad, path, "Demasiado largo para Claude", "Tiene $chars caracteres y Claude Code avisa a partir de $CLAUDE_CHARS."))
+    } else if lines > CLAUDE_LINES {
+        out.push(notice(.Info, path, "Más de $CLAUDE_LINES líneas", "Tiene $lines. La guía de Claude Code recomienda menos, porque todo entra en cada sesión."))
+    }
+}
+
+/// CLAUDE.md next to AGENTS.md: do both agents get the same instructions?
+fn check_pair(r: Repo, mut out: Vec<Notice>) {
+    let claude = has_doc(r, "CLAUDE.md")
+    let agents = has_doc(r, "AGENTS.md")
+    if claude && !agents {
+        out.push(notice(.Info, "", "Codex no recibe instrucciones", "Codex solo lee AGENTS.md y este repo no lo tiene en ${r.branch}."))
+    }
+    if !claude || !agents { return }
+    let .Some(c) = r.doc("CLAUDE.md") else { return }
+    let .Some(a) = r.doc("AGENTS.md") else { return }
+    if r.text_of(c) == r.text_of(a) { return }
+    if claude_reads(r, a) is .Yes { return }
+    // AGENTS.md may instead send Codex to CLAUDE.md in words.
+    if a.text.contains("CLAUDE.md") && line_count(a.text) < 15 { return }
+    out.push(notice(.Warn, "", "Claude y Codex leen cosas distintas", "CLAUDE.md y AGENTS.md no coinciden, y ninguno importa al otro. Con \"@AGENTS.md\" en CLAUDE.md, los dos comparten un solo archivo."))
+}
+
+/// The problems in the files every session loads.
+pub fn check_globals(g: Globals) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    for d in g.docs {
+        match d.state {
+            .File if g.ready && d.never_kept() => out.push(notice(.Warn, d.path, "No está en tu repo de globales", "${d.live} es un archivo normal, así que sus cambios no se guardan en git."))
+            .File if g.ready => out.push(notice(.Warn, d.path, "Se rompió el enlace", "Algún programa cambió ${d.live} por un archivo normal, así que ya no se guarda en tu repo."))
+            .Absent if d.lost_link(g.ready) => out.push(notice(.Warn, d.path, "Falta el enlace", "El texto está en tu repo, pero ${d.live} no existe y el agente no lo lee."))
+            .Elsewhere => out.push(notice(.Warn, d.path, "Apunta a otro lugar", "${d.live} es un enlace a un archivo que Kokumi no maneja."))
+            .Linked if g.ready && d.text != d.committed => out.push(notice(.Info, d.path, "Falta guardarlo en git", "Tus agentes ya leen el cambio, pero no tiene commit."))
+            _ => ()
+        }
+        if !d.problem.is_empty() { out.push(notice(.Bad, d.path, "No se puede editar aquí", d.problem)) }
+        if !(d.state is .Absent) { check_size(mut out, d.path, d.text) }
+    }
+    if g.codex_override {
+        out.push(notice(.Warn, "codex/AGENTS.md", "Codex lee otro archivo", "Existe ~/.codex/AGENTS.override.md y Codex lo usa en lugar de AGENTS.md."))
+    }
+    out
+}

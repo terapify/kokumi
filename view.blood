@@ -1,0 +1,1270 @@
+/// Draws the window from the state. The native editor sits over the space `editor_top` leaves.
+namespace kokumi
+
+pub const SIDE_MIN: f32 = 190.0
+pub const SIDE_MAX: f32 = 420.0
+pub const TALK_MIN: f32 = 250.0
+/// The least the proposal can shrink to.
+priv const REVIEW_MIN: f32 = 340.0
+/// The width of the strip that resizes a column.
+priv const GRIP: f32 = 9.0
+/// Around the box where the person writes to Claude. On the right there is also half of the strip.
+priv const BOX_LEFT: f32 = 14.0
+priv const BOX_RIGHT: f32 = 10.0
+priv const BOX_TOP: f32 = 6.0
+priv const BOX_BOTTOM: f32 = 10.0
+/// Inside it: above the text, at its sides, and the row with the model and the button.
+priv const ASK_TOP: f32 = 5.0
+priv const ASK_SIDE: f32 = 8.0
+priv const BAR_H: f32 = 40.0
+/// The last row of the sidebar. Its middle is the middle of the row with the model.
+priv const FOOT_H: f32 = (BOX_BOTTOM + BAR_H / 2.0) * 2.0
+/// Where the text itself starts inside the native box.
+priv const ASK_INSET: f32 = 9.0
+/// One line with some air, and about eight. After that the box scrolls.
+pub const ASK_MIN: f32 = 44.0
+pub const ASK_MAX: f32 = 146.0
+/// Room for the window's own buttons.
+priv const TITLEBAR: f32 = 44.0
+priv const HEADER: f32 = 100.0
+priv const BANNER: f32 = 44.0
+/// The row under the box with the full access switch, off and on.
+priv const FULL_OFF: f32 = 60.0
+priv const FULL_ON: f32 = 66.0
+/// The list of models.
+priv const MODELS_W: f32 = 312.0
+/// The row above the conversation, as tall as the one above the proposal.
+priv const TALK_BAR: f32 = 46.0
+/// The list of conversations, and one of them.
+priv const TALKS_W: f32 = 340.0
+priv const TALK_ROW: f32 = 46.0
+/// With less than this, the bar names the conversation without its date.
+priv const TALK_DATED: f32 = 350.0
+/// And with less than this, it uses less air and a shorter name for a batch.
+priv const TALK_NAMED: f32 = 280.0
+/// The most it needs. In a low window it covers part of the box instead of losing its top.
+priv const MODELS_H: f32 = 312.0
+
+/// A message above the text, with something to do about it.
+struct Banner { color: ui.Color, text: str, label: str, msg: Msg, second: str = "", second_msg: Msg = .CloseToast }
+
+fn banner_of(s: State, k: Look) -> Option<Banner> {
+    let at = s.at
+    if s.is_stale(at) && s.locked(at).is_empty() {
+        return .Some(Banner { color: k.warn, text: "Este archivo cambió desde que empezaste a editarlo.", label: "Conservar lo mío", msg: .KeepMine, second: "Ver diff", second_msg: .Show { tab: .Diff } })
+    }
+    if !(s.tab is .Audit) { if s.chat_at(at) is .Some(i) {
+        let d = s.draft_at(at)
+        if s.chats[i].undo.is_some() && !s.chats[i].busy && d.is_some() && !s.moved(at) && !s.saving {
+            return .Some(Banner { color: k.brand, text: "La propuesta de Claude ya está en tu borrador. ${if s.opens_pull_request() { "Falta crear el PR." } else { "Falta guardarlo." }}", label: "Deshacer propuesta", msg: .UndoProposal })
+        }
+    } }
+    if at.root.is_empty() {
+        let g = s.snap.globals
+        if s.snap.global(at.path) is .Some(d) {
+            if d.never_kept() && g.ready { return .Some(Banner { color: k.warn, text: "Este archivo todavía no está en tu repo de globales, ${base_name(g.dir)}.", label: "Guardarlo ahí", msg: .Repair { path: at.path.clone() } }) }
+            if d.lost_link(g.ready) { return .Some(Banner { color: k.warn, text: if d.state is .File { "Un programa reemplazó el enlace por un archivo normal." } else { "Tu agente no lee este archivo: falta el enlace." }, label: "Reparar enlace", msg: .Repair { path: at.path.clone() } }) }
+            if g.ready && d.state is .Linked && d.text != d.committed { return .Some(Banner { color: k.accent, text: "Un agente o un editor cambió este archivo. Falta guardarlo en git.", label: "Guardar versión", msg: .Sync { command: "commit-globals" } }) }
+            // A link to a repo of the person's own is already taken care of.
+            if !g.ready && !(d.state is .Elsewhere) { return .Some(Banner { color: k.accent, text: "Tus globales todavía no están en git.", label: "Guardarlos en un repo…", msg: .AskAdopt }) }
+        }
+        return .None
+    }
+    if (s.pulls.find_index { p => p.at == at }) is .Some(i) {
+        return .Some(Banner { color: k.accent, text: "Hay un cambio tuyo esperando en GitHub.", label: "Ver PR", msg: .Open { url: s.pulls[i].url.clone() }, second: "Quitar aviso", second_msg: .ForgetPull })
+    }
+    let .Some(r) = s.snap.repo(at.root) else { return .None }
+    let .Some(d) = r.doc(at.path) else { return .None }
+    if r.has_remote && !d.local.is_empty() && !s.compare_is_disk() && s.draft_at(at).is_none() && !(d.drift is .OtherBranch) {
+        if d.behind && d.merged.is_empty() {
+            return .Some(Banner { color: k.warn, text: "Tu disco tiene cambios que chocan con lo último de ${r.branch}. Júntalos a mano.", label: "Ver diff", msg: .Show { tab: .Diff } })
+        }
+        return .Some(Banner { color: k.warn, text: if d.behind { "Tu disco tiene cambios que no están en ${r.branch}. Al pasarlos al borrador se juntan con lo último." } else { "Tu disco tiene cambios que no están en ${r.branch}." }, label: "Pasarlos al borrador", msg: .UseDisk, second: "Ver diff", second_msg: .Show { tab: .Diff } })
+    }
+    .None
+}
+
+fn State.compare_is_disk(s: State) -> bool { s.tab is .Diff && s.compare is .Disk }
+
+/// Not "title": `sheet` already uses that key for its heading.
+priv const TITLE_KEY: str = "pr-title"
+
+/// The title field of the publish dialog, to put the caret in it.
+pub fn title_field(many: bool) -> ui.Id { ui.key("app").child(if many { "publish-lot" } else { "publish" }).child("center").child("panel").child(TITLE_KEY) }
+
+priv const TOAST_W: f32 = 560.0
+priv const TOAST_LINE: f32 = 18.0
+
+/// The height of the notice, counted from its text so the native editor can make room for it.
+fn Toast.height(t: Toast) -> f32 {
+    let lines = t.steps.len()
+    for line in t.text.split("\n") { lines += 1 + char_count(line) / 50 }
+    (if lines > 8 { 8 } else { lines }).to_f32() * TOAST_LINE + 26.0
+}
+
+/// The width of the sidebar in a window `w` points wide. It leaves room for the other two columns.
+pub fn State.side_w(s: State, w: f32) -> f32 {
+    if s.panes.hidden { 0.0 } else { std.num.min<f32>(s.panes.side, std.num.max<f32>(SIDE_MIN, w - TALK_MIN - GRIP - REVIEW_MIN)) }
+}
+
+/// The width of the conversation in a window `w` points wide. The proposal always keeps some room.
+pub fn State.talk_w(s: State, w: f32) -> f32 {
+    let room = w - s.side_w(w) - GRIP
+    let want = if s.panes.talk > 0.0 { s.panes.talk } else { std.num.max<f32>(TALK_MIN, std.num.min<f32>(400.0, room * 0.4)) }
+    std.num.max<f32>(TALK_MIN, std.num.min<f32>(want, room - REVIEW_MIN))
+}
+
+/// What there is under the box where the person writes.
+fn State.below_ask(s: State) -> f32 {
+    if !s.can_have_all(s.at) { return BOX_BOTTOM }
+    if s.chat_at(s.at) is .Some(i) { if s.chats[i].full { FULL_ON } else { FULL_OFF } } else { FULL_OFF }
+}
+
+/// The room for that box and what goes under it, at the bottom of the window.
+fn State.compose_h(s: State) -> f32 { BOX_TOP + ASK_TOP + s.ask_h + BAR_H + s.below_ask() }
+
+/// The conversation is on screen, with its box.
+fn State.is_composing(s: State) -> bool { s.loaded && s.page is .File && s.tab is .Audit && s.chat_at(s.at).is_some() }
+
+/// Where the native box for the message goes in a window of `w` by `h`, or `.None` when it must hide.
+pub fn State.ask_rect(s: State, w: f32, h: f32) -> Option<ui.Rect> {
+    if !s.is_composing() || !(s.dialog is .None) || !(s.menu is .None) { return .None }
+    .Some(ui.Rect.new(s.side_w(w) + BOX_LEFT + ASK_SIDE, h - s.below_ask() - BAR_H - s.ask_h, s.talk_w(w) - BOX_LEFT - BOX_RIGHT - ASK_SIDE * 2.0, s.ask_h))
+}
+
+/// How much of the bottom the editor leaves free: the native view covers everything Blood draws.
+pub fn editor_bottom(s: State) -> f32 {
+    let tall: f32 = 0.0
+    if s.job is .Some(t) { tall += t.height() + 12.0 }
+    if s.toast is .Some(t) { tall += t.height() + 12.0 }
+    if tall > 0.0 { tall + 12.0 } else { 0.0 }
+}
+
+/// Where the native editor goes, or `.None` when it must hide.
+pub fn editor_top(s: State) -> Option<f32> {
+    if !s.loaded || !(s.page is .File) || s.at.is_overview() || !(s.tab is .Edit) || !(s.dialog is .None) || !s.locked(s.at).is_empty() { return .None }
+    .Some(TITLEBAR + HEADER + if banner_of(s, Look.of(s.dark)) is .Some(_) { BANNER } else { 0.0 })
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = Look.of(s.dark)
+    let root = v.style(ui.Style { bg: .Some(k.bg) })
+    v.stack("app", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !s.panes.hidden { sidebar(s, k, mut v) }
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                // The settings may be what keeps the rest from loading.
+                if s.page is .Settings { settings_page(s, k, mut v) }
+                else if !s.loaded { waiting(s, k, mut v) }
+                else if s.page is .History { history_page(s, k, mut v) }
+                else if s.at.is_overview() { overview(s, k, mut v) }
+                else if s.at.is_lot() { lot_page(s, k, mut v) }
+                else { file_pane(s, k, mut v) }
+            }
+        }
+        v.row("corner", ui.Box { w: .Fill, h: .Fixed(TITLEBAR), pad: ui.Insets { top: 7.0, bottom: 0.0, left: 84.0, right: 0.0 } }) { mut v => icon_button(mut v, k, "side", "sidebar.left", if s.panes.hidden { "Mostrar la barra lateral (⌘B)" } else { "Ocultar la barra lateral (⌘B)" }, false, .ToggleSide) }
+        if s.is_composing() { match s.menu { .Models => model_list(s, k, mut v), .Talks => talk_list(s, k, mut v), .None => () } }
+        if s.toast.is_some() || s.job.is_some() { toasts(s, if s.is_composing() { s.compose_h() } else { 0.0 }, k, mut v) }
+        dialogs(s, k, mut v)
+    }
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Command)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+    v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSide)
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
+}
+
+fn waiting(s: State, k: Look, mut v: ui.View<Msg>) {
+    v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        if s.scan_error.is_empty() {
+            words(mut v, "t", "Leyendo tus repos…", 14.0, ui.FACE_REGULAR, k.text)
+            words(mut v, "hint", "Si macOS pide permiso para abrir una carpeta, acéptalo: es para leer los repos que hay ahí.", 12.5, ui.FACE_REGULAR, k.muted)
+        }
+        else {
+            words(mut v, "t", s.scan_error, 14.0, ui.FACE_REGULAR, k.bad)
+            button(mut v, k, "again", "Reintentar", .Plain, .Refresh)
+        }
+    }
+}
+
+// Sidebar
+
+fn sidebar(s: State, k: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(k.side) })
+    v.stack("side", ui.Box { w: .Fixed(s.side_w(v.width())), h: .Fill, style: st }) { mut v =>
+        side_list(s, k, mut v)
+        v.row("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => grip(mut v, k, "grip", s.dragging == .Some(.Side), .Side, 0.0) }
+    }
+}
+
+fn side_list(s: State, k: Look, mut v: ui.View<Msg>) {
+    let file = s.page is .File
+    v.col("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("bar", .Fill, .Fixed(TITLEBAR))
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            side_row(mut v, k, "all", "Resumen", file && s.at.is_overview(), 0.0, .None, false, .None, .Go { at: Target {} })
+            side_row(mut v, k, "past", "Historial", s.page is .History, 0.0, .None, false, .None, .OpenHistory { of: .None })
+            side_row(mut v, k, "lot", "Cambios en lote", file && s.at.is_lot(), 0.0, .None, false, s.lot_live(), .Go { at: lot_target() })
+            side_heading(mut v, k, "h-global", "Globales")
+            for g in s.snap.globals.docs {
+                let at = Target { path: g.path.clone() }
+                let mark: Option<ui.Color> = if g.state is .File && s.snap.globals.ready || g.state is .Elsewhere { .Some(k.warn) } else { .None }
+                side_row(mut v, k, g.path, if g.path == "claude/CLAUDE.md" { "Claude" } else { "Codex" }, file && s.at == at, 0.0, mark, s.draft_at(at).is_some(), s.live("", g.path), .Go { at: at.clone() })
+            }
+            let guide = Target { path: GUIDE_PATH.clone() }
+            side_row(mut v, k, "guide", "Guía de auditoría", file && s.at == guide, 0.0, .None, s.draft_at(guide).is_some(), .None, .Go { at: guide.clone() })
+            side_heading(mut v, k, "h-repos", "Repos")
+            for r in s.snap.repos {
+                let files = s.files(r)
+                if files.is_empty() { continue }
+                let first = Target { root: r.root.clone(), path: files[0].clone() }
+                let open = s.at.root == r.root
+                // With its files listed below, each one says it on its own row.
+                let live: Pulse = if open && files.len() > 1 { .None } else { s.live(r.root, "") }
+                side_row(mut v, k, r.root, r.name, file && open && files.len() == 1, 0.0, worst(r, k), !s.changes(r.root).is_empty(), live, .Go { at: first.clone() })
+                if !open || files.len() == 1 { continue }
+                for path in files {
+                    let at = Target { root: r.root.clone(), path: path.clone() }
+                    side_row(mut v, k, "${r.root}/$path", path, file && s.at == at, 14.0, .None, s.draft_at(at).is_some(), s.live(r.root, path), .Go { at: at.clone() })
+                }
+            }
+            v.spacer("end", .Fill, .Fixed(12.0))
+        }
+        v.row("foot", ui.Box { w: .Fill, h: .Fixed(FOOT_H), align: .Center, gap: 4.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 20.0, right: 12.0 } }) { mut v =>
+            let status = if s.scanning { "Actualizando…" } else if !s.scan_error.is_empty() { "No pude actualizar" } else if s.snap.fetched { "Al día con GitHub" } else if s.old_repos() > 0 { (if s.old_repos() == 1 { "1 repo sin actualizar" } else { "${s.old_repos()} repos sin actualizar" }) } else { "Sin consultar GitHub" }
+            one_line(mut v, "status", status, 12.0, ui.FACE_REGULAR, k.muted)
+            if !s.scanning { icon_button(mut v, k, "refresh", "arrow.clockwise", "Actualizar (⌘R)", false, .Refresh) }
+            icon_button(mut v, k, "settings", "gearshape", "Ajustes (⌘,)", s.page is .Settings, .OpenSettings)
+        }
+    }
+}
+
+/// The color of the worst notice in a repo that deserves attention.
+fn worst(r: Repo, k: Look) -> Option<ui.Color> {
+    let notices = check_repo(r)
+    if notices.is_empty() || notices[0].level is .Info { .None } else { .Some(k.level(notices[0].level)) }
+}
+
+fn side_heading(mut v: ui.View<Msg>, k: Look, key: str, label: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 18.0, bottom: 5.0, left: 10.0, right: 0.0 } }) { mut v =>
+        words(mut v, "t", label, 11.5, ui.FACE_SEMIBOLD, k.muted)
+        v.describe_heading()
+    }
+}
+
+fn side_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, indent: f32, mark: Option<ui.Color>, edited: bool, live: Pulse, move msg: Msg) {
+    let bg = if on { k.picked } else { ui.Color.clear() }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(k.picked), pressed_bg: .Some(k.line), radius: 7.0 })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(29.0), align: .Center, gap: 7.0, style: st, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 10.0 + indent, right: 10.0 } }) { mut v =>
+        one_line(mut v, "name", label, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on || indent == 0.0 { k.text } else { k.muted })
+        live_mark(mut v, k, live)
+        if edited { words(mut v, "edited", "borrador", 11.0, ui.FACE_REGULAR, k.accent) }
+        if mark is .Some(c) { dot(mut v, "mark", c) }
+    }
+    v.on_click(move msg)
+}
+
+/// Claude is working, or left an answer or a failure that nobody has seen.
+fn live_mark(mut v: ui.View<Msg>, k: Look, live: Pulse) {
+    match live {
+        .None => ()
+        .Working => { ui.kit.spinner(mut v, "live", 12.0, k.accent); v.describe_label("Claude está trabajando") }
+        .Answered => { v.system_symbol("live", "bubble.left.fill", 14.0, 11.0, ui.FACE_REGULAR, ui.IconTint.Color { color: k.accent }); v.describe_label("Claude contestó") }
+        .Failed => { v.system_symbol("live", "exclamationmark.bubble.fill", 14.0, 11.0, ui.FACE_REGULAR, ui.IconTint.Color { color: k.warn }); v.describe_label("Claude no pudo contestar") }
+    }
+}
+
+// Overview
+
+fn overview(s: State, k: Look, mut v: ui.View<Msg>) {
+    v.spacer("bar", .Fill, .Fixed(TITLEBAR))
+    let with = [r for r in 0..s.snap.repos.len() if !s.snap.repos[r].docs.is_empty()]
+    let without = [r.name.clone() for r in s.snap.repos if r.docs.is_empty() && r.problem.is_empty()]
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { top: 2.0, bottom: 28.0, left: 28.0, right: 28.0 } }) { mut v =>
+        words(mut v, "title", "Lo que leen tus agentes", 22.0, ui.FACE_SEMIBOLD, k.text)
+        v.describe_heading()
+        words(mut v, "sub", "${with.len()} de ${s.snap.repos.len()} repos tienen instrucciones en su rama principal o en tu disco.", 13.0, ui.FACE_REGULAR, k.muted)
+        for i in 0..s.snap.blocked.len() {
+            words(mut v, "blocked$i", "macOS no me deja leer ${base_name(s.snap.blocked[i])}. Actívalo en Ajustes del Sistema > Privacidad y seguridad > Archivos y carpetas > Kokumi.", 13.0, ui.FACE_REGULAR, k.warn)
+        }
+        if !s.scan_error.is_empty() { words(mut v, "err", s.scan_error, 13.0, ui.FACE_REGULAR, k.bad) }
+        v.spacer("gap", .Fill, .Fixed(6.0))
+        global_card(s, k, mut v)
+        // Repos that need attention first.
+        for urgent in [true, false] {
+            for i in 0..s.snap.repos.len() {
+                let r = s.snap.repos[i]
+                if r.docs.is_empty() && r.problem.is_empty() { continue }
+                if worst(r, k).is_some() == urgent { repo_card(s, r, k, mut v) }
+            }
+        }
+        if !without.is_empty() {
+            v.spacer("gap2", .Fill, .Fixed(8.0))
+            words(mut v, "none", "Sin instrucciones", 13.0, ui.FACE_SEMIBOLD, k.text)
+            words(mut v, "names", std.text.join(without, ", "), 13.0, ui.FACE_REGULAR, k.muted)
+        }
+    }
+}
+
+fn card(mut v: ui.View<Msg>, k: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(k.raised), radius: 10.0 })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(16.0, 13.0), style: st }) { mut v => body(mut v) }
+}
+
+fn global_card(s: State, k: Look, mut v: ui.View<Msg>) {
+    card(mut v, k, "global") { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            one_line(mut v, "name", "Globales", 14.5, ui.FACE_SEMIBOLD, k.text)
+            let g = s.snap.globals
+            if !g.ready { button(mut v, k, "adopt", "Guardarlos en un repo…", .Plain, .AskAdopt) }
+            else if s.saving { idle_button(mut v, k, "sync", "Guardando…") }
+            else if !g.has_remote { if s.snap.has_gh { button(mut v, k, "sync", "Subir a GitHub, privado", .Plain, .Sync { command: "remote" }) } }
+            else if g.ahead > 0 { button(mut v, k, "sync", if g.ahead == 1 { "Subir 1 commit" } else { "Subir ${g.ahead} commits" }, .Plain, .Sync { command: "push-globals" }) }
+        }
+        for g in s.snap.globals.docs {
+            let mine = g.path == "claude/CLAUDE.md"
+            file_line(mut v, k, g.path, short_live(g), line_count(g.text), if mine { .Yes } else { .No }, if mine { .No } else { .Yes }, Target { path: g.path.clone() })
+        }
+        notices(check_globals(s.snap.globals), k, mut v)
+    }
+}
+
+/// `~/.claude/CLAUDE.md`, whatever the home folder is called.
+fn count_lines(n: u64) -> str { if n == 1 { "1 línea" } else { "$n líneas" } }
+
+fn short_live(g: GlobalDoc) -> str { if g.path == "claude/CLAUDE.md" { "~/.claude/CLAUDE.md" } else { "~/.codex/AGENTS.md" } }
+
+fn repo_card(s: State, r: Repo, k: Look, mut v: ui.View<Msg>) {
+    card(mut v, k, r.root) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            one_line(mut v, "name", r.name, 14.5, ui.FACE_SEMIBOLD, k.text)
+            words(mut v, "branch", if r.has_remote { r.branch } else { "solo local" }, 12.0, ui.FACE_REGULAR, k.muted)
+        }
+        for d in r.docs {
+            let text = if d.oid.is_empty() { d.local.clone() } else { r.text_of(d) }
+            file_line(mut v, k, d.path, d.path, line_count(text), claude_reads(r, d), codex_reads(d), Target { root: r.root.clone(), path: d.path.clone() })
+        }
+        notices(check_repo(r), k, mut v)
+        if r.doc("CLAUDE.md") is .Some(c) {
+            if r.doc("AGENTS.md").is_none() && s.changes(r.root).is_empty() && c.link.is_empty() && !c.oid.is_empty() && imports(c.text).is_empty() {
+                button(mut v, k, "unify", "Compartir con Codex", .Plain, .Unify { root: r.root.clone() })
+            }
+        }
+    }
+}
+
+/// A file, its length, and who loads it.
+fn file_line(mut v: ui.View<Msg>, k: Look, key: str, label: str, lines: u64, claude: Reads, codex: Reads, at: Target) {
+    let st = v.style(ui.Style { hover_bg: .Some(k.line), radius: 6.0 })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        one_line(mut v, "path", label, 12.5, ui.FACE_MONO, k.text)
+        words(mut v, "n", count_lines(lines), 12.0, ui.FACE_REGULAR, k.muted)
+        readers(mut v, k, claude, codex)
+    }
+    v.on_click(.Go { at: at.clone() })
+}
+
+fn readers(mut v: ui.View<Msg>, k: Look, claude: Reads, codex: Reads) {
+    if claude is .Yes { chip(mut v, "claude", "Claude lo lee", k.lavender) }
+    if codex is .Yes { chip(mut v, "codex", "Codex lo lee", k.sky) }
+    if claude is .No && codex is .No { chip(mut v, "nobody", "Nadie lo lee", k.sun) }
+}
+
+fn notices(list: Vec<Notice>, k: Look, mut v: ui.View<Msg>) {
+    for i in 0..list.len() {
+        let n = list[i]
+        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 9.0, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
+            v.col("mark", ui.Box { w: .Fixed(6.0), h: .Hug, pad: ui.Insets { top: 6.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v => dot(mut v, "d", k.level(n.level)) }
+            v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                words(mut v, "title", if n.path.is_empty() { n.title } else { "${n.path}: ${n.title}" }, 12.5, ui.FACE_MEDIUM, k.text)
+                words(mut v, "detail", n.detail, 12.5, ui.FACE_REGULAR, k.muted)
+            }
+        }
+    }
+}
+
+// One file
+
+fn file_pane(s: State, k: Look, mut v: ui.View<Msg>) {
+    let at = s.at
+    let changed = s.draft_at(at).is_some()
+    v.spacer("bar", .Fill, .Fixed(TITLEBAR - 14.0))
+    v.col("header", ui.Box { w: .Fill, h: .Fixed(HEADER + 14.0), gap: 6.0, pad: ui.Insets { top: 0.0, bottom: 10.0, left: 24.0, right: 24.0 } }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+            one_line(mut v, "path", title_of(at), 19.0, ui.FACE_SEMIBOLD, k.text)
+            if at.root.is_empty() {
+                if at.path != GUIDE_PATH { let mine = at.path == "claude/CLAUDE.md"; readers(mut v, k, if mine { .Yes } else { .No }, if mine { .No } else { .Yes }) }
+            } else if s.snap.repo(at.root) is .Some(r) {
+                if r.doc(at.path) is .Some(d) { readers(mut v, k, claude_reads(r, d), codex_reads(d)) }
+            }
+        }
+        one_line(mut v, "where", where_of(s), 12.0, ui.FACE_REGULAR, k.muted)
+        v.row("tools", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 4.0 }) { mut v =>
+            tab_button(mut v, k, "edit", "Editar", s.tab is .Edit, .Show { tab: .Edit })
+            tab_button(mut v, k, "diff", "Diff", s.tab is .Diff, .Show { tab: .Diff })
+            if s.chat_at(at).is_some() || s.can_talk() {
+                tab_button(mut v, k, "audit", "Chat", s.tab is .Audit, .Show { tab: .Audit })
+                live_mark(mut v, k, s.live(at.root, at.path))
+            }
+            else if (s.past.find_index { p => p.at == at }) is .Some(_) { icon_button(mut v, k, "past", "clock.arrow.circlepath", "Historial de este archivo", false, .OpenHistory { of: .Some(at.clone()) }) }
+            v.space()
+            if s.lot_item(at) is .Some(_) { button(mut v, k, "lot", "Volver al lote", .Quiet, .Go { at: lot_target() }) }
+            if at.path != GUIDE_PATH && !s.snap.has_claude { idle_button(mut v, k, "run", "Falta Claude Code para el chat") }
+            if changed {
+                if !s.saving { button(mut v, k, "discard", "Descartar", .Quiet, .AskDiscard) }
+                if !s.locked(at).is_empty() { return }
+                if s.saving { idle_button(mut v, k, "main", "Guardando…") }
+                else if s.opens_pull_request() { button(mut v, k, "main", "Crear PR…", .Main, .AskPublish) }
+                else { button(mut v, k, "main", "Guardar", .Main, .Save) }
+            }
+        }
+    }
+    if banner_of(s, k) is .Some(b) { banner(b, k, mut v) }
+    rule(mut v, k, "rule")
+    match s.tab {
+        .Edit => if !s.locked(at).is_empty() { nothing(mut v, k, s.locked(at)) }
+        .Diff => diff_tab(s, k, mut v)
+        .Audit => audit_tab(s, k, mut v)
+    }
+}
+
+fn running(s: State) -> bool {
+    if s.chat_at(s.at) is .Some(i) { s.chats[i].busy } else { false }
+}
+
+fn title_of(at: Target) -> str {
+    if at.path == GUIDE_PATH { "Guía de auditoría" } else if at.is_lot() { "Cambios en lote" } else if at.path == "claude/CLAUDE.md" { "Global de Claude" } else if at.path == "codex/AGENTS.md" && at.root.is_empty() { "Global de Codex" } else { at.path.clone() }
+}
+
+fn where_of(s: State) -> str {
+    let at = s.at
+    if at.root.is_empty() {
+        if at.path == GUIDE_PATH { return "Lo que Kokumi le pide a Claude cuando audita un archivo." }
+        return if s.snap.global(at.path) is .Some(g) { short_live(g) } else { "" }
+    }
+    let .Some(r) = s.snap.repo(at.root) else { return "" }
+    let n = line_count(s.text_at(at))
+    if r.has_remote { "${r.name}, rama ${r.branch}. ${count_lines(n)}." } else { "${r.name}, solo en tu disco. ${count_lines(n)}." }
+}
+
+fn banner(b: Banner, k: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(b.color.with_alpha(0.12)) })
+    v.row("banner", ui.Box { w: .Fill, h: .Fixed(BANNER), align: .Center, gap: 8.0, style: st, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+        one_line(mut v, "t", b.text, 13.0, ui.FACE_REGULAR, k.text)
+        if !b.second.is_empty() { button(mut v, k, "second", b.second, .Quiet, b.second_msg.clone()) }
+        button(mut v, k, "do", b.label, .Plain, b.msg.clone())
+    }
+}
+
+fn nothing(mut v: ui.View<Msg>, k: Look, text: str) {
+    v.col("nothing", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(40.0) }) { mut v =>
+        words(mut v, "t", text, 13.5, ui.FACE_REGULAR, k.muted)
+    }
+}
+
+fn diff_tab(s: State, k: Look, mut v: ui.View<Msg>) {
+    let (a, b) = s.sides()
+    let many = s.differs_on_disk() || s.has_pair()
+    if many || !s.rows.is_empty() { v.row("compare", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+        // A single comparison only needs the names of its two sides.
+        if many { tab_button(mut v, k, "mine", "Tu borrador", s.compare is .Mine, .Pick { compare: .Mine }) }
+        if s.differs_on_disk() { tab_button(mut v, k, "disk", "Tu disco", s.compare is .Disk, .Pick { compare: .Disk }) }
+        if s.has_pair() { tab_button(mut v, k, "pair", "CLAUDE.md y AGENTS.md", s.compare is .Pair, .Pick { compare: .Pair }) }
+        if many { v.space() }
+        words(mut v, "a", "− ${a.0}", 12.0, ui.FACE_REGULAR, k.bad)
+        words(mut v, "b", "+ ${b.0}", 12.0, ui.FACE_REGULAR, k.good)
+    } }
+    if s.rows.is_empty() { nothing(mut v, k, if s.compare is .Mine { "No tienes cambios sin guardar en este archivo." } else { "No hay diferencias." }) } else { v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v => rows_of(s.rows, k, mut v) } }
+}
+
+fn rows_of(rows: Vec<Row>, k: Look, mut v: ui.View<Msg>) {
+    for i in 0..rows.len() { diff_line(rows[i], i, false, false, k, mut v) }
+}
+
+/// One line of a diff. `off` fades a change the person left out, and `picked` marks the ones that
+/// belong to the finding on screen.
+fn diff_line(row: Row, i: u64, off: bool, picked: bool, k: Look, mut v: ui.View<Msg>) {
+    let tint: f32 = if off { 0.04 } else { 0.14 }
+    let (bg, sign) = match row.kind {
+        .Added => (ui.Color.over_srgb(k.bg, k.good, tint), "+")
+        .Removed => (ui.Color.over_srgb(k.bg, k.bad, tint), "−")
+        .Gap | .Head => (k.raised, "")
+        .Same => (ui.Color.clear(), "")
+    }
+    let st = v.style(ui.Style { bg: .Some(bg) })
+    if row.kind is .Gap {
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(10.0), style: st }) { mut v => v.decorative() }
+        return
+    }
+    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: st, gap: 10.0, pad: ui.Insets { top: 2.0, bottom: 2.0, left: 17.0, right: 20.0 } }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(if picked { k.accent } else { ui.Color.clear() }) })
+        v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: bar })
+        v.decorative()
+        let n = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(k.muted) })
+        v.text_box("n", "${if row.b > 0 { row.b } else { row.a }}", .Fixed(30.0), .Hug, n)
+        v.text_box("sign", sign, .Fixed(10.0), .Hug, n)
+        let code = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(if off { k.muted } else { k.text }) })
+        v.text_box("line", if row.text.is_empty() { " " } else { row.text }, .Fill, .Hug, code)
+    }
+}
+
+// The audit: the conversation on the left, what it changes on the right
+
+fn audit_area() -> ui.Id { ui.key("app").child("panes").child("main").child("audit") }
+
+/// The scroll area of the conversation.
+pub fn thread_area() -> ui.Id { audit_area().child("talk").child("thread") }
+
+/// The scroll area of the proposal.
+pub fn review_area() -> ui.Id { audit_area().child("review").child("rows") }
+
+/// The strips that resize the columns.
+pub fn side_grip() -> ui.Id { ui.key("app").child("panes").child("side").child("edge").child("grip") }
+pub fn talk_grip() -> ui.Id { audit_area().child("split") }
+
+fn audit_tab(s: State, k: Look, mut v: ui.View<Msg>) {
+    let .Some(i) = s.chat_at(s.at) else { nothing(mut v, k, "Todavía no hablas con Claude de este archivo."); return }
+    let c = s.chats[i]
+    let left = s.talk_w(v.width())
+    let edge = s.side_w(v.width())
+    let many = s.at.is_lot()
+    let closed = !s.locked(s.at).is_empty() || many && !s.lot_is_free()
+    v.row("audit", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("talk", ui.Box { w: .Fixed(left), h: .Fill }) { mut v =>
+            if !many { talk_bar(s, c, left, k, mut v); rule(mut v, k, "rule") }
+            v.scroll("thread", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { top: 14.0, bottom: 16.0, left: 24.0, right: 14.0 } }) { mut v =>
+                if c.turns.is_empty() { if many { lot_intro(c.ask, k, mut v) } else { talk_intro(s, c.ask, k, mut v) } }
+                for j in 0..c.turns.len() { v.col_ix(j, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v => turn(s, c, j, k, mut v) } }
+            }
+            composer(s, c, closed, k, mut v)
+        }
+        grip(mut v, k, "split", s.dragging == .Some(.Talk), .Talk, edge)
+        v.col("review", ui.Box { w: .Fill, h: .Fill }) { mut v => if many { lot_list(s, c, k, mut v) } else { review(s, c, k, mut v) } }
+    }
+    if !(s.dialog is .None) || many { return }
+    v.key(.Down, ui.Mods {}, .StepFinding { down: true })
+    v.key(.Up, ui.Mods {}, .StepFinding { down: false })
+    v.key(.Enter, ui.Mods { cmd: true }, .UseProposal)
+}
+
+/// What a conversation is, in a word or two.
+fn kind_of(task: bool, talk: bool) -> str { if task { "Cambio en lote" } else if talk { "Chat" } else { "Auditoría" } }
+
+/// `28 dic, 19:30`, from a date with its year.
+fn short_when(when: str) -> str {
+    let parts = when.split(" ")
+    if parts.len() == 4 { "${parts[0]} ${parts[1]}, ${parts[3]}" } else { when.clone() }
+}
+
+/// Which conversation is on screen, the others about the same file, and how to start one.
+fn talk_bar(s: State, c: Chat, wide: f32, k: Look, mut v: ui.View<Msg>) {
+    let narrow = wide < TALK_NAMED
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(TALK_BAR), align: .Center, gap: if narrow { 1.0 } else { 4.0 }, pad: ui.Insets { top: 0.0, bottom: 0.0, left: BOX_LEFT, right: BOX_RIGHT } }) { mut v =>
+        let talks = s.talks_of(c.at)
+        let name = if c.turns.is_empty() { "Chat nuevo" } else if c.task && narrow { "Lote" } else { kind_of(c.task, c.talk) }
+        if c.session > 0 && wide >= TALK_DATED { if (talks.find_index { p => p.id == c.session }) is .Some(n) { name = "$name, ${short_when(talks[n].when)}" } }
+        // While Claude answers, the conversation stays. The list also leads to the archived ones.
+        let others = !c.busy && (s.past.find_index { p => p.at == c.at }) is .Some(_)
+        let st = v.style(ui.Style { bg: .Some(if s.menu is .Talks { k.picked } else { ui.Color.clear() }), hover_bg: .Some(if others { k.picked } else { ui.Color.clear() }), radius: 7.0, clip_children: true })
+        v.row("which", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: if narrow { 3.0 } else { 5.0 }, style: st, pad: ui.Insets.xy(if narrow { 7.0 } else { 10.0 }, 0.0) }) { mut v =>
+            words(mut v, "t", name, 13.0, ui.FACE_SEMIBOLD, k.text)
+            if others { v.system_symbol("i", "chevron.down", 11.0, 8.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.muted }) }
+        }
+        if others { v.on_click(.Toggle { menu: .Talks }); v.describe_label("$name. Ver los chats de este archivo") }
+        v.space()
+        if c.busy || !s.can_talk() { return }
+        if !c.turns.is_empty() { icon_button(mut v, k, "new", "plus", "Chat nuevo", false, .NewTalk) }
+        button(mut v, k, "run", "Auditar", if c.turns.is_empty() { .Main } else { .Plain }, .RunAudit)
+    }
+}
+
+/// The conversations about the file on screen, under the bar that names the open one.
+fn talk_list(s: State, k: Look, mut v: ui.View<Msg>) {
+    let .Some(i) = s.chat_at(s.at) else { return }
+    let c = s.chats[i]
+    let talks = s.talks_of(s.at)
+    let top = TITLEBAR + HEADER + (if banner_of(s, k) is .Some(_) { BANNER } else { 0.0 }) + TALK_BAR - 6.0
+    // In a low window it lists fewer; the history has them all.
+    let room = ((v.height() - top - 110.0) / TALK_ROW).to_u64()
+    let most = std.num.max<u64>(1, std.num.min<u64>(6, room))
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("talks", ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
+        let outside = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("outside", ui.Box { style: outside, w: .Fill, h: .Fill })
+        v.on_click(.Toggle { menu: .Talks })
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Start, pad: ui.Insets { top, bottom: 0.0, left: s.side_w(v.width()) + BOX_LEFT, right: 0.0 } }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(if k.kit is .Dark { k.raised } else { k.bg }), border_w: 1.0, border: .Some(k.line), radius: 12.0, pad: ui.Insets.all(8.0) })
+            v.col("panel", ui.Box { style: panel, w: .Fixed(TALKS_W), h: .Hug, gap: 1.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Toggle { menu: .Talks })
+                list_title(mut v, k, "Chats de este archivo")
+                // One without an answer is not in the history.
+                if c.session == 0 && !c.turns.is_empty() { talk_row(mut v, k, "now", kind_of(c.task, c.talk), "", "Sin respuesta. Si abres otro, este no se guarda.", true, .Toggle { menu: .Talks }) }
+                else if talks.is_empty() { v.col("none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(9.0, 6.0) }) { mut v => words(mut v, "t", "Solo hay archivados.", 12.5, ui.FACE_REGULAR, k.muted) } }
+                for n in 0..talks.len() {
+                    if n >= most { break }
+                    let p = talks[n]
+                    let on = p.id == c.session
+                    talk_row(mut v, k, "p${p.id}", title_of_talk(p), short_when(p.when), p.summary, on, if on { .Toggle { menu: .Talks } } else { .OpenSession { id: p.id } })
+                }
+                v.spacer("gap", .Fill, .Fixed(4.0))
+                rule(mut v, k, "rule")
+                v.spacer("gap2", .Fill, .Fixed(4.0))
+                list_choice(mut v, k, "all", "Ver el historial de este archivo${if talks.len() > most { " (${talks.len()})" } else { "" }}", false, .OpenHistory { of: .Some(s.at.clone()) })
+            }
+        }
+    }
+}
+
+/// What tells a conversation from the others about the same file: what the person asked for.
+fn title_of_talk(p: Session) -> str { if p.talk && !p.ask.is_empty() { p.ask.clone() } else { kind_of(p.task, p.talk) } }
+
+fn talk_row(mut v: ui.View<Msg>, k: Look, key: str, title: str, when: str, more: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(k.picked), pressed_bg: .Some(k.line), radius: 7.0 })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(TALK_ROW), justify: .Center, gap: 1.0, style: st, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            one_line(mut v, "t", title, 13.0, ui.FACE_MEDIUM, k.text)
+            if !when.is_empty() { words(mut v, "when", when, 11.5, ui.FACE_REGULAR, k.muted) }
+            if on { v.system_symbol("i", "checkmark", 13.0, 10.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.accent }) }
+        }
+        one_line(mut v, "more", more, 11.5, ui.FACE_REGULAR, k.muted)
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+/// Where the person writes: a box that floats under the conversation, with the model and the button
+/// that sends. `ask_rect` puts the native text on it, so the two must agree.
+fn composer(s: State, c: Chat, closed: bool, k: Look, mut v: ui.View<Msg>) {
+    v.col("compose", ui.Box { w: .Fill, h: .Fixed(s.compose_h()), pad: ui.Insets { top: BOX_TOP, bottom: 0.0, left: BOX_LEFT, right: BOX_RIGHT } }) { mut v =>
+        let box = v.style(ui.Style { bg: .Some(k.raised), radius: 14.0, border_w: 1.0, border: .Some(if c.full { k.warn } else { k.line }) })
+        v.col("box", ui.Box { w: .Fill, h: .Fixed(ASK_TOP + s.ask_h + BAR_H), style: box, pad: ui.Insets { top: ASK_TOP, bottom: 0.0, left: ASK_SIDE, right: ASK_SIDE } }) { mut v =>
+            // The native text covers this one. It stays visible behind a dialog and under the list.
+            let clip = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(ASK_INSET, 7.0) })
+            v.col("ask", ui.Box { w: .Fill, h: .Fixed(s.ask_h), style: clip }) { mut v => words(mut v, "t", if c.ask.is_empty() { "Pregunta o pide un cambio" } else { c.ask }, 13.0, ui.FACE_REGULAR, if c.ask.is_empty() { k.muted } else { k.text }) }
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), align: .Center, gap: 8.0 }) { mut v =>
+                model_button(s, c, k, mut v)
+                v.spacer("s", .Fill, .Fixed(1.0))
+                if c.busy { round_button(mut v, k, "stop", "stop.fill", "Detener", .Some(.StopAudit)) }
+                else { round_button(mut v, k, "send", "arrow.up", "Enviar", if c.ask.trim().is_empty() || closed { .None } else { .Some(.Send) }) }
+            }
+        }
+        if s.can_have_all(s.at) { full_switch(c, s.below_ask(), k, mut v) }
+    }
+}
+
+/// The model that answers and how much it thinks. Short enough for the narrowest column.
+fn model_label(s: State, c: Chat) -> str {
+    // Only a name written by hand in config.json is long enough to be cut.
+    // The name Claude Code gave counts only while the choice is the one it started with.
+    let name = clip(model_name(if c.model.is_empty() || c.chosen != s.config.model { s.config.model } else { c.model }), 14)
+    if !one_of(EFFORTS, s.config.effort) { return if name.is_empty() { "Predeterminado" } else { name } }
+    let effort = effort_name(s.config.effort)
+    if name.is_empty() { "Esfuerzo ${std.text.lower(effort)}" } else { "$name · $effort" }
+}
+
+fn model_button(s: State, c: Chat, k: Look, mut v: ui.View<Msg>) {
+    let label = model_label(s, c)
+    let st = v.style(ui.Style { bg: .Some(if s.menu is .Models { k.picked } else { ui.Color.clear() }), hover_bg: .Some(k.picked), pressed_bg: .Some(k.line), radius: 7.0 })
+    v.row("model", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets.xy(ASK_INSET, 0.0) }) { mut v =>
+        words(mut v, "t", label, 12.5, ui.FACE_MEDIUM, k.muted)
+        v.system_symbol("i", "chevron.down", 11.0, 8.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.muted })
+    }
+    v.on_click(.Toggle { menu: .Models })
+    v.describe_label("Modelo y esfuerzo: $label")
+}
+
+/// The models and the efforts, over the box where the person writes. The choice is for every
+/// conversation, and counts from the next message.
+fn model_list(s: State, k: Look, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("models", ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
+        let outside = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("outside", ui.Box { style: outside, w: .Fill, h: .Fill })
+        v.on_click(.Toggle { menu: .Models })
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets { top: 0.0, bottom: std.num.max<f32>(8.0, std.num.min<f32>(s.compose_h(), v.height() - MODELS_H)), left: s.side_w(v.width()) + BOX_LEFT, right: 0.0 } }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(if k.kit is .Dark { k.raised } else { k.bg }), border_w: 1.0, border: .Some(k.line), radius: 12.0, pad: ui.Insets.all(8.0) })
+            v.col("panel", ui.Box { style: panel, w: .Fixed(MODELS_W), h: .Hug, gap: 6.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Toggle { menu: .Models })
+                v.row("both", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.col("models", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        list_title(mut v, k, "Modelo")
+                        let now = s.config.model
+                        list_choice(mut v, k, "none", "Predeterminado", now.is_empty(), .Set { tweak: .Model { name: "" } })
+                        for m in MODELS { list_choice(mut v, k, m, model_name(m), now == m, .Set { tweak: .Model { name: m.clone() } }) }
+                        // One that the person wrote in config.json.
+                        if !now.is_empty() && !one_of(MODELS, now) { list_choice(mut v, k, "own", if now.contains("[") { now.clone() } else { model_name(now) }, true, .Set { tweak: .Model { name: now.clone() } }) }
+                    }
+                    v.col("efforts", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        list_title(mut v, k, "Esfuerzo")
+                        list_choice(mut v, k, "none", "Predeterminado", !one_of(EFFORTS, s.config.effort), .Set { tweak: .Effort { level: "" } })
+                        for e in EFFORTS { list_choice(mut v, k, e, effort_name(e), s.config.effort == e, .Set { tweak: .Effort { level: e.clone() } }) }
+                    }
+                }
+                v.col("note", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 2.0, bottom: 4.0, left: 9.0, right: 9.0 } }) { mut v =>
+                    words(mut v, "t", if s.config_error.is_empty() { "Se aplica a todos los chats desde el siguiente mensaje. Predeterminado es el que Claude Code trae de fábrica." } else { s.config_error }, 11.5, ui.FACE_REGULAR, if s.config_error.is_empty() { k.muted } else { k.bad })
+                    // Another model takes another process, and the old one takes its commands along.
+                    if (s.chats.find_index { c => c.full }) is .Some(_) { words(mut v, "cut", "Al cambiarlo, lo que Claude haya dejado corriendo con acceso completo se corta con el siguiente mensaje.", 11.5, ui.FACE_REGULAR, k.warn) }
+                }
+            }
+        }
+    }
+}
+
+fn list_title(mut v: ui.View<Msg>, k: Look, label: str) {
+    v.col("title", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 4.0, bottom: 4.0, left: 9.0, right: 0.0 } }) { mut v =>
+        words(mut v, "t", label, 11.5, ui.FACE_SEMIBOLD, k.muted)
+        v.describe_heading()
+    }
+}
+
+fn list_choice(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(k.picked), pressed_bg: .Some(k.line), radius: 7.0 })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(27.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        one_line(mut v, "t", label, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, k.text)
+        if on { v.system_symbol("i", "checkmark", 13.0, 10.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.accent }) }
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+/// Full access for one conversation, with what it means in plain words.
+fn full_switch(c: Chat, tall: f32, k: Look, mut v: ui.View<Msg>) {
+    v.row("full", ui.Box { w: .Fill, h: .Fixed(tall), align: .Center, gap: 10.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: ASK_SIDE + ASK_INSET, right: ASK_SIDE } }) { mut v =>
+        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            words(mut v, "l", "Acceso completo", 12.0, ui.FACE_MEDIUM, if c.full { k.warn } else { k.muted })
+            if c.full { words(mut v, "h", "Ejecuta, usa tus MCP, escribe y lee secretos sin preguntarte.", 11.5, ui.FACE_REGULAR, k.text) }
+            else { words(mut v, "h", "Solo lee. Evita archivos de secretos.", 11.5, ui.FACE_REGULAR, k.muted) }
+        }
+        if c.busy { words(mut v, "on", if c.full { "Activo" } else { "Apagado" }, 12.0, ui.FACE_REGULAR, k.muted) } else { toggle(mut v, k, "on", "Acceso completo en este chat", c.full, .Full) }
+    }
+}
+
+/// The edge of a column, to drag it. `from` is where the column starts.
+fn grip(mut v: ui.View<Msg>, k: Look, key: str, held: bool, column: Column, from: f32) {
+    let st = v.style(ui.Style { bg: .Some(if held { k.picked } else { ui.Color.clear() }), hover_bg: .Some(k.picked) })
+    v.row(key, ui.Box { w: .Fixed(GRIP), h: .Fill, justify: .Center, style: st }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(if held { k.brand } else { k.line }) })
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+        v.decorative()
+    }
+    v.on_drag { e =>
+        let to = e.rect.x + e.x - e.start_x - from + if column is .Side { GRIP } else { 0.0 }
+        .Some(Msg.Resize { column, to, end: e.kind is .End || e.kind is .Cancel })
+    }
+    v.describe_label("Cambiar el ancho de la columna")
+}
+
+/// One question and its answer. Only the last answer shows its findings in full.
+fn turn(s: State, c: Chat, j: u64, k: Look, mut v: ui.View<Msg>) {
+    let t = c.turns[j]
+    let last = j + 1 == c.turns.len()
+    let live = last && c.busy
+    if !t.ask.is_empty() {
+        let st = v.style(ui.Style { bg: .Some(k.picked), radius: 10.0 })
+        v.col("ask", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: st }) { mut v => words(mut v, "t", t.ask, 13.0, ui.FACE_REGULAR, k.text) }
+        v.describe_label("Tú: ${t.ask}")
+    }
+    if live {
+        if !t.said.is_empty() { words(mut v, "said", t.said, 13.0, ui.FACE_REGULAR, k.text) }
+        let from = if t.looked.len() > 5 { t.looked.len() - 5 } else { 0 }
+        if from > 0 { words(mut v, "more", "$from pasos antes", 12.0, ui.FACE_REGULAR, k.muted) }
+        for i in from..t.looked.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => one_line(mut v, "t", t.looked[i], 12.0, ui.FACE_REGULAR, k.muted) } }
+    } else if !t.looked.is_empty() {
+        let read = t.looked.len() - std.num.min(t.did.len(), t.looked.len())
+        if read > 0 { words(mut v, "looked", if t.looked.len() == 1 { t.looked[0].clone() } else if read == 1 { "Hizo 1 lectura o búsqueda" } else { "Hizo $read lecturas y búsquedas" }, 12.0, ui.FACE_REGULAR, k.muted) }
+        // Whatever it did with full access is always in sight.
+        if !t.did.is_empty() { v.col("did", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            for i in 0..t.did.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => words(mut v, "t", t.did[i], 11.5, ui.FACE_MONO, k.muted) } }
+        } }
+    }
+    if t.audit is .Some(a) {
+        if !a.summary.is_empty() { words(mut v, "summary", a.summary, 13.5, ui.FACE_REGULAR, k.text) }
+        if c.answer() == .Some(j) { findings(s, c, t, a.findings, k, mut v) } else { earlier(c, t, a.findings, j, k, mut v) }
+    }
+    else if live {
+        let (a, started) = read_partial(t.raw)
+        if !a.summary.is_empty() { words(mut v, "summary", a.summary, 13.5, ui.FACE_REGULAR, k.text) }
+        v.col("findings", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v => for i in 0..a.findings.len() { arriving(a.findings[i], i, c.talk, k, mut v) } }
+        v.row("busy", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 13.0, k.accent)
+            words(mut v, "t", if c.retrying { "Claude Code tuvo un problema de conexión y está reintentando…" } else if started { "Escribiendo el texto…" } else if !a.summary.is_empty() { if c.talk { "Escribiendo los cambios…" } else { "Escribiendo los hallazgos…" } } else { "Revisando…" }, 12.5, ui.FACE_REGULAR, k.muted)
+            v.describe_live_polite()
+        }
+    }
+    if !t.error.is_empty() {
+        words(mut v, "error", t.error, 13.0, ui.FACE_REGULAR, if t.error == STOPPED { k.muted } else { k.bad })
+        if last && !c.busy { v.row("retry", ui.Box { w: .Fill, h: .Hug }) { mut v => button(mut v, k, "again", "Reintentar", .Plain, .Retry) } }
+    }
+}
+
+/// The findings of the last answer, as a list the person checks off. Each one opens on its own.
+fn findings(s: State, c: Chat, t: Turn, list: Vec<Finding>, k: Look, mut v: ui.View<Msg>) {
+    if list.is_empty() { return }
+    v.row("progress", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        one_line(mut v, "n", if t.done.is_empty() { count_notes(c.talk, list.len()) } else { "${t.done.len()} de ${list.len()} ${if c.talk { "atendidas" } else { "atendidos" }}" }, 12.0, ui.FACE_MEDIUM, if t.done.len() == list.len() { k.good } else { k.muted })
+        button(mut v, k, "all", "${if c.wide { "Cerrar" } else { "Abrir" }} ${if c.talk { "todas" } else { "todos" }}", .Quiet, .OpenAll)
+    }
+    let linked = s.links.len() == list.len()
+    v.col("findings", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        for i in 0..list.len() {
+            let links: Option<Vec<u64>> = if linked { .Some(s.links[i].clone()) } else { .None }
+            finding(list[i], i, c.talk, c.wide || c.picked == .Some(i), c.picked == .Some(i), t.done.contains(i), t.fresh.contains(i), links, k, mut v)
+        }
+    }
+}
+
+/// What Claude lists in a conversation that is not an audit are the changes it made.
+fn count_notes(talk: bool, n: u64) -> str { if !talk { count_findings(n) } else if n == 1 { "1 nota" } else { "$n notas" } }
+
+fn count_findings(n: u64) -> str { if n == 1 { "1 hallazgo" } else { "$n hallazgos" } }
+
+/// The findings of an answer that is no longer the last: a line, and their titles on request.
+fn earlier(c: Chat, t: Turn, list: Vec<Finding>, j: u64, k: Look, mut v: ui.View<Msg>) {
+    if list.is_empty() { return }
+    let open = c.listed.contains(j)
+    v.row("count", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        v.system_symbol("arrow", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: k.muted })
+        v.decorative()
+        words(mut v, "n", count_notes(c.talk, list.len()), 12.0, ui.FACE_REGULAR, k.muted)
+    }
+    v.on_click(.ListTurn { ix: j })
+    if !open { return }
+    v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 16.0, right: 0.0 } }) { mut v =>
+        for i in 0..list.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.col("mark", ui.Box { w: .Fixed(8.0), h: .Hug, pad: ui.Insets { top: 5.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v => dot(mut v, "d", severity(list[i], k).2) }
+            words(mut v, "t", if t.done.contains(i) { "${list[i].title} (${if c.talk { "atendida" } else { "atendido" }})" } else { list[i].title.clone() }, 12.5, ui.FACE_REGULAR, k.muted)
+        } }
+    }
+}
+
+fn severity(f: Finding, k: Look) -> (str, Tint, ui.Color) {
+    match f.severity { "high" => ("Importante", k.blush, k.bad), "medium" => ("Conviene", k.sun, k.warn), _ => ("Detalle", k.mist, k.muted) }
+}
+
+/// A finding that Claude is still writing.
+fn arriving(f: Finding, i: u64, talk: bool, k: Look, mut v: ui.View<Msg>) {
+    let (label, tint, _) = severity(f, k)
+    let st = v.style(ui.Style { bg: .Some(k.raised), radius: 10.0 })
+    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets.xy(12.0, 9.0), style: st }) { mut v =>
+        if !talk || f.severity != "low" { chip(mut v, "level", label, tint) }
+        words(mut v, "title", f.title, 13.0, ui.FACE_MEDIUM, k.text)
+    }
+}
+
+/// `links` are the changes that belong to the finding, or `.None` while nobody knows.
+fn finding(f: Finding, i: u64, talk: bool, open: bool, picked: bool, done: bool, fresh: bool, links: Option<Vec<u64>>, k: Look, mut v: ui.View<Msg>) {
+    let (label, tint, _) = severity(f, k)
+    let st = v.style(ui.Style { bg: .Some(k.raised), radius: 10.0, border_w: 1.0, border: .Some(if picked { k.accent } else { k.raised }) })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { top: 6.0, bottom: 6.0, left: 7.0, right: 7.0 }, style: st }) { mut v =>
+        check(mut v, k, "done", if done { "Marcar como pendiente: ${f.title}" } else { "Marcar como ${if talk { "atendida" } else { "atendido" }}: ${f.title}" }, done, .Check { ix: i })
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets { top: 3.0, bottom: 3.0, left: 0.0, right: 0.0 } }) { mut v =>
+            let hover = v.style(ui.Style { radius: 6.0, hover_bg: .Some(k.line.with_alpha(0.4)) })
+            v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: hover }) { mut v =>
+                v.col("titles", ui.Box { w: .Fill, h: .Hug }) { mut v => words(mut v, "title", f.title, 13.0, ui.FACE_SEMIBOLD, if done { k.muted } else { k.text }) }
+                v.col("arrow", ui.Box { w: .Fixed(14.0), h: .Hug, pad: ui.Insets { top: 2.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+                    v.system_symbol("s", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.muted })
+                    v.decorative()
+                }
+            }
+            v.on_click(.PickFinding { ix: i })
+            v.describe_label("$label: ${f.title}")
+            v.describe(if open { ui.EXPANDED } else { 0 }, "")
+            v.row("marks", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if !talk || f.severity != "low" { chip(mut v, "level", label, if done { k.mist } else { tint }) }
+                if fresh && !done { chip(mut v, "fresh", "Nuevo", k.lavender) }
+                v.space()
+                if links is .Some(list) { where_button(f, i, list, k, mut v) }
+            }
+            if open {
+                words(mut v, "detail", f.detail, 12.5, ui.FACE_REGULAR, k.muted)
+                if !f.quote.is_empty() { words(mut v, "quote", f.quote, 11.5, ui.FACE_MONO, k.muted) }
+            }
+        }
+    }
+}
+
+/// Which changes the finding explains. A click goes through them.
+fn where_button(f: Finding, i: u64, links: Vec<u64>, k: Look, mut v: ui.View<Msg>) {
+    if links.is_empty() {
+        words(mut v, "where", if f.edits.is_empty() { "Sin cambio en el texto" } else { "No lo ubiqué en el texto" }, 11.5, ui.FACE_REGULAR, k.muted)
+        return
+    }
+    let label = if links.len() == 1 { "Cambio ${links[0] + 1}" } else if links.len() < 4 { "Cambios ${std.text.join(["${b + 1}" for b in links], ", ")}" } else { "${links.len()} cambios" }
+    let st = v.style(ui.Style { color: .Some(k.accent), hover_bg: .Some(k.picked), radius: 5.0, pad: ui.Insets.xy(5.0, 1.0), font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center) })
+    v.button_box("where", label, .Hug, .Fixed(20.0), st, .NextChange { ix: i })
+}
+
+/// What saving does with the file on screen, for the button that uses and saves at once.
+fn save_label(s: State) -> str { if s.opens_pull_request() { "Usar y crear PR…" } else { "Usar y guardar" } }
+
+fn review(s: State, c: Chat, k: Look, mut v: ui.View<Msg>) {
+    let writing = c.busy && s.blocks.is_empty() && !s.rows.is_empty()
+    let n = s.blocks.len()
+    let seen = headings(s.rows)
+    let kept = seen - [b for b in c.off if b < seen].len()
+    let waiting = c.proposed.is_some()
+    let drafted = if s.draft_at(c.at) is .Some(d) { if c.used is .Some(u) { s.drafts[d].text == u.after && s.drafts[d].text != s.drafts[d].base } else { false } } else { false }
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 16.0, right: 24.0 } }) { mut v =>
+        let head = if writing { "Escribiendo…" }
+            else if c.busy && waiting { "Propuesta anterior" }
+            else if !waiting && c.used.is_some() { if s.saving { "Guardando…" } else if drafted { "Ya está en tu borrador" } else { "Lo que usaste" } }
+            else if n == 1 { "1 cambio" } else if n > 1 { "$n cambios" } else { "Propuesta" }
+        one_line(mut v, "t", head, 13.5, ui.FACE_SEMIBOLD, k.text)
+        if c.busy { return }
+        if !waiting {
+            if c.undo.is_some() && drafted && !s.moved(c.at) && !s.saving { button(mut v, k, "undo", "Deshacer", .Quiet, .UndoProposal) }
+            if drafted { button(mut v, k, "diff", "Ver diff", .Plain, .Show { tab: .Diff }) }
+        } else if n > 0 && s.locked(c.at).is_empty() && !s.moved(c.at) {
+            if kept == 0 { idle_button(mut v, k, "use", "Sin cambios elegidos") }
+            else {
+                button(mut v, k, "use", if kept == n { "Usar" } else { "Usar $kept de $n" }, .Plain, .UseProposal)
+                v.describe_label("Usar como borrador")
+                if !s.saving { button(mut v, k, "save", save_label(s), .Main, .UseAndSave) }
+            }
+        }
+    }
+    rule(mut v, k, "rule")
+    let locked = s.locked(c.at)
+    if !locked.is_empty() {
+        v.col("locked", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(20.0, 10.0) }) { mut v => words(mut v, "t", locked, 13.0, ui.FACE_REGULAR, k.warn) }
+    } else if !c.busy && waiting && n > 0 && s.moved(c.at) {
+        let st = v.style(ui.Style { bg: .Some(k.warn.with_alpha(0.12)) })
+        v.col("moved", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+            words(mut v, "t", "El archivo cambió después de que Claude lo leyó. Usar esta propuesta borraría esos cambios.", 13.0, ui.FACE_REGULAR, k.text)
+            v.row("do", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                button(mut v, k, "again", "Rehacer sobre mi texto", .Plain, .AskAgain)
+                button(mut v, k, "anyway", "Usarla y borrar esos cambios", .Danger, .UseAnyway)
+            }
+        }
+    }
+    if s.rows.is_empty() {
+        nothing(mut v, k, if c.busy { "Aquí vas a ver el texto mientras Claude lo escribe." }
+            else if waiting { "No propone cambios al texto." }
+            else { "Todavía no hay una propuesta." })
+        return
+    }
+    let mine: Vec<u64> = []
+    if c.picked is .Some(p) { if p < s.links.len() { mine = s.links[p].clone() } }
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..s.rows.len() {
+            let row = s.rows[i]
+            let off = row.block > 0 && waiting && c.off.contains(row.block - 1)
+            if row.kind is .Head { change_head(s, c, row.block - 1, i, off, k, mut v) }
+            else { diff_line(row, i, off, row.block > 0 && mine.contains(row.block - 1), k, mut v) }
+        }
+        if s.rows.len() >= MAX_ROWS { v.row_ix(s.rows.len(), ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(20.0, 12.0) }) { mut v => words(mut v, "cut", if seen < n && waiting { "El texto es muy largo. Los cambios del ${seen + 1} al $n no caben aquí y no se van a usar. Usa estos y pide los demás en el chat." } else { "El texto es muy largo: aquí solo cabe una parte." }, 12.5, ui.FACE_REGULAR, k.warn) } }
+    }
+}
+
+/// The line above a change: its number, the findings behind it, and whether to keep it.
+fn change_head(s: State, c: Chat, block: u64, i: u64, off: bool, k: Look, mut v: ui.View<Msg>) {
+    let why: Vec<str> = []
+    if c.answer() is .Some(j) { if c.turns[j].audit is .Some(a) {
+        for x in 0..a.findings.len() { if x < s.links.len() { if s.links[x].contains(block) { why.push(a.findings[x].title.clone()) } } }
+    } }
+    let st = v.style(ui.Style { bg: .Some(k.raised) })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 20.0, right: 14.0 } }) { mut v =>
+        words(mut v, "n", "${block + 1}", 12.5, ui.FACE_SEMIBOLD, if off { k.muted } else { k.accent })
+        one_line(mut v, "why", if why.is_empty() { "Claude no explica este cambio" } else { std.text.join(why, ". ") }, 12.5, ui.FACE_REGULAR, if why.is_empty() { k.warn } else { k.muted })
+        if !c.busy && c.proposed.is_some() {
+            button(mut v, k, "keep", if off { "Incluir" } else { "Omitir" }, .Quiet, .Keep { block })
+            v.describe_label(if off { "Incluir el cambio ${block + 1}" } else { "Omitir el cambio ${block + 1}" })
+        }
+    }
+}
+
+// Over everything
+
+/// `above` is the height of what it must not cover at the bottom.
+/// What just happened, and under it what is still going on.
+fn toasts(s: State, above: f32, k: Look, mut v: ui.View<Msg>) {
+    v.col("toast", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, gap: 12.0, pad: ui.Insets { top: 12.0, bottom: 12.0 + above, left: 20.0, right: 20.0 } }) { mut v =>
+        if s.toast is .Some(t) { toast("box", t, k, mut v) }
+        if s.job is .Some(t) { toast("job", t, k, mut v) }
+    }
+}
+
+fn toast(key: str, t: Toast, k: Look, mut v: ui.View<Msg>) {
+    let color = match t.tone { .Good => k.good, .Bad => k.bad, .Busy => k.accent }
+    let st = v.style(ui.Style { bg: .Some(k.raised), radius: 10.0, border_w: 1.0, border: .Some(color.with_alpha(0.5)) })
+    v.row(key, ui.Box { w: .Fixed(TOAST_W), h: .Fixed(t.height()), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 10.0), style: st }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            words(mut v, "t", t.text, 13.0, if t.steps.is_empty() { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }, k.text)
+            for i in 0..t.steps.len() { toast_step(t.steps[i], i, t.done, k, mut v) }
+        }
+        v.describe_live_polite()
+        // It goes away on its own, with the answer.
+        if t.tone is .Busy { if t.steps.is_empty() { ui.kit.spinner(mut v, "spin", 14.0, k.accent) }; return }
+        if !t.url.is_empty() { button(mut v, k, "see", "Abrir en GitHub", .Main, .Open { url: t.url.clone() }) }
+        icon_button(mut v, k, "close", "xmark", "Cerrar", false, .CloseToast)
+    }
+}
+
+/// One part of a long job: done, under way or waiting.
+fn toast_step(label: str, i: u64, done: u64, k: Look, mut v: ui.View<Msg>) {
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(TOAST_LINE), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("i", ui.Box { w: .Fixed(14.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if i < done { v.system_symbol("s", "checkmark", 12.0, 9.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.good }) }
+            else if i == done { ui.kit.spinner(mut v, "spin", 11.0, k.accent) }
+            else { dot(mut v, "dot", k.line) }
+        }
+        words(mut v, "t", label, 12.5, ui.FACE_REGULAR, if i == done { k.text } else { k.muted })
+    }
+}
+
+/// A question over the window. Escape or a click outside closes it. The dialog of the kit does the
+/// same, with grays of its own.
+fn sheet(mut v: ui.View<Msg>, k: Look, key: str, open: bool, title: str, body: |mut ui.View<Msg>| -> ()) {
+    if !open { return }
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0).with_alpha(if k.kit is .Dark { 0.5 } else { 0.32 })) })
+    v.stack(key, ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
+        let outside = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("outside", ui.Box { style: outside, w: .Fill, h: .Fill })
+        v.on_click(.CloseDialog)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(if k.kit is .Dark { k.raised } else { k.bg }), border_w: 1.0, border: .Some(k.line), radius: 12.0, pad: ui.Insets.all(20.0) })
+            v.col("panel", ui.Box { style: panel, w: .Fixed(440.0), h: .Hug, gap: 14.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .CloseDialog)
+                words(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, k.text)
+                body(mut v)
+            }
+        }
+    }
+}
+
+fn dialogs(s: State, k: Look, mut v: ui.View<Msg>) {
+    sheet(mut v, k, "publish", s.dialog is .Publish, "Crear PR") { mut v =>
+        let changes = s.changes(s.at.root)
+        let .Some(r) = s.snap.repo(s.at.root) else { return }
+        words(mut v, "what", "${std.text.join([c.path.clone() for c in changes], ", ")} en ${r.name}, sobre ${r.branch}. Tu carpeta de trabajo no cambia.", 13.0, ui.FACE_REGULAR, k.muted)
+        let field = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), radius: 7.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(10.0, 6.0) })
+        words(mut v, "l1", "Título", 12.0, ui.FACE_MEDIUM, k.muted)
+        v.field(TITLE_KEY, "Título", s.title, ui.FieldSpec { style: field }) { move t => .Title { text: t } }
+        words(mut v, "l2", "Descripción, si hace falta", 12.0, ui.FACE_MEDIUM, k.muted)
+        v.field("body", " ", s.body, ui.FieldSpec { style: field }) { move t => .Body { text: t } }
+        v.describe_label("Descripción")
+        if s.protection is .Open { v.row("direct", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.col("l", ui.Box { w: .Fill, h: .Hug }) { mut v => words(mut v, "t", "Publicar directo en ${r.branch}, sin PR", 13.0, ui.FACE_REGULAR, k.text) }
+            toggle(mut v, k, "on", "Publicar directo en ${r.branch}, sin PR", s.direct, .Direct)
+        } }
+        if s.toast is .Some(t) { if t.tone is .Bad { words(mut v, "err", t.text, 12.5, ui.FACE_REGULAR, k.bad) } }
+        dialog_buttons(mut v, k, if s.saving { "" } else if s.direct { "Publicar en ${r.branch}" } else { "Crear PR" }, .Main, .Publish)
+    }
+    sheet(mut v, k, "publish-lot", s.dialog is .PublishLot, "Publicar el lote") { mut v =>
+        let those = [o.at.clone() for o in s.lot.out]
+        let (repos, alone) = s.lot_shape(those)
+        if !repos.is_empty() { words(mut v, "what", "Un PR ${if repos.len() == 1 { "en" } else { "por repo:" }} ${some_of(repos)}. Tu carpeta de trabajo no cambia.", 13.0, ui.FACE_REGULAR, k.muted) }
+        if !alone.is_empty() { words(mut v, "alone", "${if alone.len() == 1 { "Se guarda" } else { "Se guardan" }} sin PR: ${some_of(alone)}.", 13.0, ui.FACE_REGULAR, k.muted) }
+        let mixed = s.lot_mixed(those)
+        if !mixed.is_empty() { words(mut v, "mixed", "También se incluye lo que ya tenías en borrador en ${some_of(mixed)}.", 13.0, ui.FACE_REGULAR, k.warn) }
+        let unseen = s.lot_unseen(those)
+        if !unseen.is_empty() { words(mut v, "unseen", "Sin revisar: ${some_of(unseen)}.", 13.0, ui.FACE_REGULAR, k.warn) }
+        let field = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), radius: 7.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(10.0, 6.0) })
+        if s.lot_titled() {
+            words(mut v, "l1", "Título", 12.0, ui.FACE_MEDIUM, k.muted)
+            v.field(TITLE_KEY, "Título", s.title, ui.FieldSpec { style: field }) { move t => .Title { text: t } }
+        }
+        if !repos.is_empty() {
+            words(mut v, "l2", "Descripción, si hace falta", 12.0, ui.FACE_MEDIUM, k.muted)
+            v.field("body", " ", s.body, ui.FieldSpec { style: field }) { move t => .Body { text: t } }
+            v.describe_label("Descripción")
+        }
+        dialog_buttons(mut v, k, lot_label(repos.len(), alone.len()), .Main, .PublishLot)
+    }
+    sheet(mut v, k, "discard", s.dialog is .Discard, "¿Descartar tu borrador?") { mut v =>
+        words(mut v, "t", "Se pierden los cambios sin guardar de ${name_of(s, s.at)}. ${published_stays(s)}", 13.0, ui.FACE_REGULAR, k.muted)
+        dialog_buttons(mut v, k, "Descartar", .Danger, .Discard)
+    }
+    sheet(mut v, k, "forget", s.dialog is .Forget { .. }, "¿Eliminar este chat?") { mut v =>
+        words(mut v, "t", "Se borran el chat, los hallazgos y la propuesta. El archivo, sus commits y sus PR no cambian. Si solo quieres quitarlo de la lista, archívalo.", 13.0, ui.FACE_REGULAR, k.muted)
+        dialog_buttons(mut v, k, "Eliminar", .Danger, .Forget)
+    }
+    sheet(mut v, k, "adopt", s.dialog is .Adopt, "Guardar tus globales en un repo") { mut v =>
+        words(mut v, "t", "Kokumi copia los originales, los mueve a una carpeta con git, ${to_home(s.home, s.snap.globals.dir)}, y deja un enlace en su lugar. Claude y Codex los siguen leyendo igual, y cada cambio queda en git.", 13.0, ui.FACE_REGULAR, k.muted)
+        words(mut v, "t2", "${if s.snap.has_gh { "Si quieres, también crea el repo privado ${base_name(s.snap.globals.dir)} en GitHub. " } else { "" }}Tus credenciales y las sesiones de tus agentes no se tocan.", 13.0, ui.FACE_REGULAR, k.muted)
+        v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, k, "cancel", "Cancelar", .Quiet, .CloseDialog)
+            button(mut v, k, "local", "Solo en mi Mac", .Plain, .Adopt { github: false })
+            if s.snap.has_gh { button(mut v, k, "github", "Crear repo privado", .Main, .Adopt { github: true }) }
+        }
+    }
+}
+
+/// What discarding a draft leaves alone.
+fn published_stays(s: State) -> str {
+    if s.snap.repo(s.at.root) is .Some(r) { if r.has_remote { return "Lo que está en ${r.branch} no cambia." } }
+    "El archivo guardado no cambia."
+}
+
+/// An empty `label` means the work is on its way.
+fn dialog_buttons(mut v: ui.View<Msg>, k: Look, label: str, act: Act, move msg: Msg) {
+    v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+        if label.is_empty() { idle_button(mut v, k, "ok", "Publicando…") }
+        else {
+            button(mut v, k, "cancel", "Cancelar", .Quiet, .CloseDialog)
+            button(mut v, k, "ok", label, act, msg.clone())
+        }
+    }
+}
+
+// A change to many files
+
+fn lot_page(s: State, k: Look, mut v: ui.View<Msg>) {
+    v.spacer("bar", .Fill, .Fixed(TITLEBAR - 14.0))
+    v.col("header", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { top: 0.0, bottom: 12.0, left: 24.0, right: 24.0 } }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+            one_line(mut v, "t", "Cambios en lote", 19.0, ui.FACE_SEMIBOLD, k.text)
+            if s.chat_at(s.at) is .Some(i) { if !s.chats[i].turns.is_empty() && !s.chats[i].busy && s.lot_is_free() { button(mut v, k, "new", "Nuevo lote", .Quiet, .NewLot) } }
+        }
+        one_line(mut v, "sub", "Pide un cambio, revisa la lista y publícalo en varios repos a la vez.", 12.0, ui.FACE_REGULAR, k.muted)
+    }
+    rule(mut v, k, "rule")
+    audit_tab(s, k, mut v)
+}
+
+priv const IDEAS: [str; 3] = [
+    "Pasa lo que tienen en común mis dos globales a AGENTS.md, y deja CLAUDE.md importándolo con @.",
+    "Busca las reglas que se repiten en varios repos, súbelas al global y quítalas de cada repo.",
+    "¿Qué archivos mencionan comandos o herramientas que su repo ya no usa? Propón corregirlos."
+]
+
+fn lot_intro(ask: str, k: Look, mut v: ui.View<Msg>) {
+    words(mut v, "t", "Escribe abajo qué quieres cambiar. Claude lee todos tus CLAUDE.md y AGENTS.md y te dice cuáles tocaría y qué haría en cada uno. Todavía no cambia nada.", 13.0, ui.FACE_REGULAR, k.text)
+    let ideas: Vec<str> = [x.clone() for x in IDEAS]
+    if ask.trim().is_empty() || ideas.contains(ask) { examples(ideas, k, mut v) }
+}
+
+/// Things the person could ask. A click writes one in the box, where it can be changed.
+fn examples(ideas: Vec<str>, k: Look, mut v: ui.View<Msg>) {
+    words(mut v, "e", "Por ejemplo", 12.0, ui.FACE_MEDIUM, k.muted)
+    for i in 0..ideas.len() {
+        let st = v.style(ui.Style { bg: .Some(k.raised), hover_bg: .Some(k.picked), radius: 10.0 })
+        v.col_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 9.0), style: st }) { mut v => words(mut v, "t", ideas[i], 12.5, ui.FACE_REGULAR, k.text) }
+        v.on_click(.Ask { text: ideas[i].clone() })
+    }
+}
+
+/// What to do in a conversation that has not started.
+fn talk_intro(s: State, ask: str, k: Look, mut v: ui.View<Msg>) {
+    words(mut v, "t", "Pide un cambio o pregunta algo sobre este archivo. Claude propone y tú decides qué usar. Para que lo revise completo con tu guía, elige Auditar.", 13.0, ui.FACE_REGULAR, k.text)
+    let ideas: Vec<str> = []
+    let line = s.import_line()
+    if !line.is_empty() { ideas.push("Importa $line al principio, quita lo que ya dice ese archivo y deja solo lo específico de Claude Code.") }
+    if s.reading(s.at).trim().is_empty() { if !s.at.root.is_empty() { ideas.push("Escribe una primera versión corta con lo que un agente necesita saber de este repo.") } }
+    else {
+        ideas.push("Quita lo repetido y acorta el texto sin cambiar ninguna regla.")
+        ideas.push("¿Qué le falta a este archivo para que un agente trabaje bien?")
+    }
+    // A click on one would replace what the person is writing.
+    if !ideas.is_empty() && (ask.trim().is_empty() || ideas.contains(ask)) { examples(ideas, k, mut v) }
+}
+
+/// The first names of a list, and how many are left.
+fn some_of(names: Vec<str>) -> str {
+    if names.len() <= 6 { return std.text.join(names, ", ") }
+    "${std.text.join([names[i].clone() for i in 0..5], ", ")} y ${names.len() - 5} más"
+}
+
+fn count_files(n: u64) -> str { if n == 1 { "1 archivo" } else { "$n archivos" } }
+
+fn lot_label(repos: u64, alone: u64) -> str {
+    let pulls = if repos == 1 { "1 PR" } else { "$repos PR" }
+    if repos == 0 { "Guardar ${count_files(alone)}" } else if alone == 0 { "Crear $pulls" } else { "Crear $pulls y guardar $alone" }
+}
+
+/// The files of the plan, and where each one is.
+fn lot_list(s: State, c: Chat, k: Look, mut v: ui.View<Msg>) {
+    let n = s.lot.items.len()
+    if c.busy || n == 0 {
+        nothing(mut v, k, if c.busy { "Claude está leyendo tus archivos para decidir cuáles tocar." } else if c.answer().is_some() { "No hay archivos que cambiar." } else { "Aquí vas a ver la lista de archivos y lo que Claude haría en cada uno." })
+        return
+    }
+    let todo = s.lot_in([.Planned, .Failed, .Stopped]).len()
+    let ready = s.lot_ready().len()
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 16.0, right: 24.0 } }) { mut v =>
+        let left = [x.on for x in s.lot.items if s.standing(x) is .Waiting || s.standing(x) is .Working].len()
+        let head = if s.lot.sending is .Some(p) { "Publicando ${if p.root.is_empty() { "los globales" } else { repo_name(s, p.root) }}…" } else if s.lot.running { if left == 1 { "Falta 1 archivo" } else { "Faltan $left archivos" } } else if todo > 0 && ready > 0 { "" } else { count_files(n) }
+        one_line(mut v, "t", head, 13.5, ui.FACE_SEMIBOLD, k.text)
+        if !s.lot_is_free() {
+            if s.lot.running { button(mut v, k, "stop", "Detener", .Plain, .StopLot) }
+            else if !s.lot.parcels.is_empty() { button(mut v, k, "stop", "No publicar los demás", .Plain, .StopLot) }
+            return
+        }
+        if todo > 0 { button(mut v, k, "run", if ready > 0 { "Preparar $todo" } else { "Preparar ${count_files(todo)}" }, if ready > 0 { .Plain } else { .Main }, .RunLot) }
+        if ready > 0 { let (repos, alone) = s.lot_shape(s.ready_ats()); if s.saving { idle_button(mut v, k, "send", "Guardando…") } else { button(mut v, k, "send", "${lot_label(repos.len(), alone.len())}…", .Main, .AskPublishLot) } }
+    }
+    rule(mut v, k, "rule")
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { top: 12.0, bottom: 20.0, left: 16.0, right: 20.0 } }) { mut v =>
+        if todo > 0 && s.lot_is_free() { words(mut v, "cost", "Cada archivo abre su propio chat con Claude, tres a la vez, y todos cuentan en tu plan. Desmarca los que no quieras.", 12.0, ui.FACE_REGULAR, k.muted) }
+        for i in 0..n { lot_row(s, s.lot.items[i], i, k, mut v) }
+    }
+}
+
+fn standing_chip(at: Standing, x: Item, k: Look) -> (str, Tint) {
+    match at {
+        .Blocked => ("No se puede", k.mist)
+        .Planned => ("Por preparar", k.mist)
+        .Waiting => ("En fila", k.mist)
+        .Working => ("Trabajando…", k.lavender)
+        .Stopped => ("Detenido", k.mist)
+        .Failed => ("Falló", k.blush)
+        .Same => ("Sin cambios", k.mist)
+        .Ready => if x.seen { ("Listo: +${x.added} −${x.removed}", k.mint) } else { ("Sin revisar: +${x.added} −${x.removed}", k.sky) }
+        .Undoes => ("Quita tu borrador", k.sun)
+        .Moved => ("Revísalo a mano", k.sun)
+        .Drafted => ("En tu borrador: +${x.added} −${x.removed}", k.mint)
+        .Replaced => ("Fuera del lote", k.sun)
+        .Sending => ("Publicando…", k.lavender)
+        .Sent => (if x.url.contains("/pull/") { "PR abierto" } else if x.by_hand { "Falta abrir el PR" } else { "Guardado" }, k.sky)
+    }
+}
+
+fn lot_row(s: State, x: Item, i: u64, k: Look, mut v: ui.View<Msg>) {
+    let at = s.standing(x)
+    let (label, tint) = standing_chip(at, x, k)
+    let open = s.lot.open == .Some(i)
+    let st = v.style(ui.Style { bg: .Some(k.raised), radius: 10.0 })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { top: 8.0, bottom: 8.0, left: 8.0, right: 12.0 }, style: st }) { mut v =>
+        if at is .Blocked || at is .Sending || at is .Working || at is .Sent { v.spacer("gap", .Fixed(24.0), .Fixed(24.0)) } else { check(mut v, k, "on", if x.on { "Dejar fuera ${name_of(s, x.at)}" } else { "Incluir ${name_of(s, x.at)}" }, x.on, .PickItem { ix: i }) }
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets { top: 3.0, bottom: 2.0, left: 0.0, right: 0.0 } }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                one_line(mut v, "name", name_of(s, x.at), 13.0, ui.FACE_SEMIBOLD, if x.on { k.text } else { k.muted })
+                chip(mut v, "chip", label, tint)
+            }
+            if !x.why.is_empty() { words(mut v, "why", x.why, 12.5, ui.FACE_REGULAR, k.text) }
+            if at is .Planned { words(mut v, "ask", x.ask, 12.0, ui.FACE_REGULAR, k.muted) }
+            if !x.problem.is_empty() { words(mut v, "problem", x.problem, 12.5, ui.FACE_REGULAR, k.warn) }
+            if !x.error.is_empty() { words(mut v, "error", x.error, 12.5, ui.FACE_REGULAR, k.bad) }
+            if !x.note.is_empty() { words(mut v, "note", x.note, 12.5, ui.FACE_REGULAR, k.warn) }
+            let said = if s.lot_chat(x) is .Some(c) { last_word(s.chats[c]) } else { "" }
+            if !said.is_empty() && (at is .Same || at is .Ready || at is .Failed) { words(mut v, "said", said, 12.0, ui.FACE_REGULAR, if at is .Failed { k.bad } else { k.muted }) }
+            if at is .Moved { words(mut v, "moved", "El archivo cambió desde que Claude lo leyó. Ábrelo para decidir qué conservar.", 12.0, ui.FACE_REGULAR, k.muted) }
+            if at is .Replaced { words(mut v, "replaced", "Ya no está abierto el chat de este lote. Abre el archivo para seguir desde ahí, o prepáralo otra vez.", 12.0, ui.FACE_REGULAR, k.muted) }
+            if at is .Undoes { words(mut v, "undoes", "Claude propone dejar el archivo como ya está guardado, así que no hay nada que publicar. Abre el chat y elige Usar para quitar tu borrador.", 12.0, ui.FACE_REGULAR, k.muted) }
+            let live = at is .Undoes || at is .Stopped || at is .Replaced || at is .Working || at is .Failed || at is .Same || at is .Ready || at is .Moved || at is .Drafted
+            if live || !x.url.is_empty() { v.row("do", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                if at is .Ready || at is .Drafted { button(mut v, k, "see", if open { "Ocultar el cambio" } else { "Ver el cambio" }, .Plain, .OpenItem { ix: i }) }
+                if live { button(mut v, k, "go", if at is .Replaced { "Abrir el archivo" } else { "Abrir el chat" }, if at is .Ready || at is .Drafted { .Quiet } else { .Plain }, .Go { at: x.at.clone() }) }
+                if (at is .Failed || at is .Stopped || at is .Replaced || at is .Moved && !s.is_stale(x.at)) && s.lot_is_free() { button(mut v, k, "again", if at is .Failed || at is .Stopped { "Reintentar" } else { "Preparar otra vez" }, .Quiet, .RetryItem { ix: i }) }
+                if !x.url.is_empty() { button(mut v, k, "url", if x.by_hand { "Abrir el PR en GitHub" } else if x.url.contains("/pull/") { "Ver PR #${base_name(x.url)}" } else { "Ver en GitHub" }, .Plain, .Open { url: x.url.clone() }) }
+            } }
+            if open && (at is .Ready || at is .Drafted) && !s.rows.is_empty() {
+                let box = v.style(ui.Style { bg: .Some(k.bg), radius: 7.0, border_w: 1.0, border: .Some(k.line), clip_children: true })
+                v.col("diff", ui.Box { w: .Fill, h: .Hug, style: box }) { mut v => rows_of(s.rows, k, mut v) }
+            }
+        }
+    }
+}
+
+/// How the last answer of a conversation ended, in a sentence.
+fn last_word(c: Chat) -> str {
+    if c.turns.is_empty() { return "" }
+    let t = c.turns[c.turns.len() - 1]
+    if !t.error.is_empty() { return t.error.clone() }
+    if t.audit is .Some(a) { a.summary.clone() } else { "" }
+}

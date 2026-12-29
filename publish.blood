@@ -1,0 +1,156 @@
+/// Publishes edits as a commit on top of the default branch, without touching the checkout, its
+/// index or its branches: the commit is built with git's own object commands and then pushed.
+namespace kokumi
+
+/// A private scratch file, removed by whoever made it.
+fn scratch(t: Tools, name: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let dir = "${t.support}/tmp"
+    let path = "$dir/${std.sys.Process.pid()}-$name"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, text)?
+    } catch { e => fail oops("No pude escribir un archivo temporal: ${io_message(e)}") }
+    path
+}
+
+fn discard(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Asks GitHub whether people may push to `branch` directly, through both branch protection and
+/// rulesets. An administrator could push anyway, so git would never say no on its own.
+pub fn protection(t: Tools, slug: str, branch: str) -> Protection needs { std.sys.Process } {
+    if t.gh.is_empty() || slug.is_empty() { return .Unknown }
+    try {
+        let classic = t.run([t.gh.clone(), "api", "repos/$slug/branches/$branch", "--jq", ".protected"], Call { seconds: 20 })?
+        if !ok(classic) { return .Unknown }
+        if classic.stdout.trim() == "true" { return .Protected }
+        let rules = t.run([t.gh.clone(), "api", "repos/$slug/rules/branches/$branch", "--jq", "length"], Call { seconds: 20 })?
+        if classic.stdout.trim() != "false" || !ok(rules) { return .Unknown }
+        if rules.stdout.trim() == "0" { .Open } else { .Protected }
+    } catch { Oops { .. } => .Unknown }
+}
+
+/// Turns a title into a branch name: lowercase letters and digits joined by dashes.
+pub fn branch_slug(title: str) -> str {
+    let out = ""
+    for c in title.chars() {
+        let keep: u32 = match c {
+            'á' | 'Á' => 'a'
+            'é' | 'É' => 'e'
+            'í' | 'Í' => 'i'
+            'ó' | 'Ó' => 'o'
+            'ú' | 'Ú' | 'ü' | 'Ü' => 'u'
+            'ñ' | 'Ñ' => 'n'
+            _ if c >= 'A' && c <= 'Z' => c + 32
+            _ if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' => c
+            _ => 0
+        }
+        if out.len() >= 40 { break }
+        if keep != 0 { std.text.push_char(mut out, std.text.Char(keep)) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "cambios" } else { out }
+}
+
+pub fn publish(t: Tools, req: PublishRequest) -> Published needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let root = req.root
+    if req.changes.is_empty() { fail oops("No hay cambios que publicar.") }
+    if req.title.trim().is_empty() { fail oops("Escribe un título para el cambio.") }
+    let url = quiet(t, root, ["config", "--get", "remote.origin.url"])
+    if url.is_empty() { fail oops("Este repo no tiene un remoto llamado origin.") }
+    let slug = origin_slug(t, root)
+    check_push_address(t, root)?
+    for c in req.changes {
+        if c.mode != "100644" && c.mode != "100755" { fail oops("${c.path} es un enlace en la rama principal. Edita el archivo al que apunta.") }
+    }
+    let branch = fetch_default(t, root)?
+    if req.direct {
+        match protection(t, slug, branch) {
+            .Open => ()
+            .Protected => fail oops("$branch está protegida, así que este cambio necesita un PR.")
+            .Unknown => fail oops("No pude confirmar si $branch está protegida, así que este cambio necesita un PR.")
+        }
+    }
+    let base = t.git_in(root, ["rev-parse", "refs/remotes/origin/$branch"])?
+    for c in req.changes {
+        if quiet(t, root, ["rev-parse", "-q", "--verify", "$base:${c.path}"]) != c.oid {
+            fail oops("${c.path} cambió en $branch mientras lo editabas. Actualiza, revisa el diff y vuelve a publicar.")
+        }
+    }
+    let entries = tree(t, root, base)?
+    for c in req.changes {
+        if same_but_case(entries, c.path) is .Some(tracked) { fail oops("El repo ya tiene $tracked. Publicar también ${c.path} chocaría en macOS, donde son el mismo archivo.") }
+    }
+    let commit = build_commit(t, root, base, req)?
+    let target = if req.direct { branch.clone() } else { "kokumi/${branch_slug(req.title)}-${commit[0..7]}" }
+    let _ = t.git_with(root, ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", "origin", "$commit:refs/heads/$target"], Call { seconds: 600 })?
+    // A clone that follows only another branch does not note this push by itself.
+    if req.direct { let _ = quiet(t, root, ["update-ref", "refs/remotes/origin/$branch", commit.clone()]) }
+    if req.direct { return Published { commit, branch: target, url: if slug.is_empty() { "" } else { "https://github.com/$slug/commit/$commit" } } }
+    open_pull_request(t, root, slug, branch, req, Published { commit, branch: target })
+}
+
+/// `origin` can read from one place and push to another, such as a fork or several mirrors. The
+/// protection check and the pull request would then be about a repo that never got the commit.
+fn check_push_address(t: Tools, root: str) needs { std.sys.Process } fails { Oops } {
+    let from = t.git_in(root, ["remote", "get-url", "origin"])?
+    let to = t.git_in(root, ["remote", "get-url", "--push", "--all", "origin"])?.lines()
+    if to.len() == 1 && same_place(t, from, to[0]) { return }
+    fail oops("En este repo, origin lee de un lugar y sube a otro. Kokumi no publica aquí para no mandar el cambio al repo equivocado.")
+}
+
+/// Writes the new files on top of `base` and returns the commit. Uses its own index file.
+fn build_commit(t: Tools, root: str, base: str, req: PublishRequest) -> str needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let index = scratch(t, "index", "")?
+    // git wants to create the index itself: an empty file is not a valid one.
+    discard(index)
+    defer discard(index)
+    let env: Vec<str> = ["GIT_INDEX_FILE=$index"]
+    let _ = t.git_with(root, ["read-tree", base.clone()], Call { env: env.clone() })?
+    for c in req.changes {
+        let file = scratch(t, "blob", c.text)?
+        defer discard(file)
+        let oid = t.git_in(root, ["hash-object", "-w", "--no-filters", file.clone()])?
+        let _ = t.git_with(root, ["update-index", "--add", "--cacheinfo", "${c.mode},$oid,${c.path}"], Call { env: env.clone() })?
+    }
+    let made = t.git_with(root, ["write-tree"], Call { env: env.clone() })?
+    if made == t.git_in(root, ["rev-parse", "$base^{tree}"])? { fail oops("El texto es igual al que ya está publicado.") }
+    let args: Vec<str> = ["commit-tree", move made, "-p", base.clone(), "-m", req.title.trim().clone()]
+    if !req.body.trim().is_empty() { args.push("-m"); args.push(req.body.trim().clone()) }
+    if quiet(t, root, ["config", "--type=bool", "--get", "commit.gpgsign"]) == "true" { args.push("-S") }
+    t.git_in(root, args)?
+}
+
+/// The branch is already on GitHub here, so nothing fails from now on: without `gh`, or when it
+/// refuses, the person opens the pull request in the browser.
+fn open_pull_request(t: Tools, root: str, slug: str, base: str, req: PublishRequest, move done: Published) -> Published needs { std.sys.Process } {
+    if slug.is_empty() {
+        done.note = "Subí la rama ${done.branch}. El remoto no es de GitHub, así que abre el PR en tu servidor."
+        return done
+    }
+    done.url = "https://github.com/$slug/compare/$base...${done.branch}?expand=1"
+    done.finish_in_browser = true
+    if t.gh.is_empty() { return done }
+    let argv: Vec<str> = [t.gh.clone(), "pr", "create", "--repo", slug.clone(), "--base", base.clone(), "--head", done.branch.clone(), "--title", req.title.trim().clone(), "--body", req.body.trim().clone()]
+    let out = try { t.run(argv, Call { dir: root.clone(), seconds: 60 })? } catch { Oops { message } => { done.note = message; return done } }
+    if !ok(out) { done.note = last_words(out); return done }
+    for line in out.stdout.lines() {
+        if line.starts_with("https://") {
+            done.url = line.trim().clone()
+            done.finish_in_browser = false
+        }
+    }
+    done
+}
+
+/// Writes a file where the agent reads it. Follows a symbolic link to the real file, because
+/// replacing the link itself would disconnect it.
+pub fn save_file(path: str, text: str) needs { std.sys.Fs } fails { Oops } {
+    try {
+        let real = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() }
+        let dir = dir_name(real)
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(real, text)?
+    } catch { e => fail oops("No pude guardar $path: ${io_message(e)}") }
+}

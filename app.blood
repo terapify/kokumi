@@ -1,0 +1,1357 @@
+/// What the window shows and how each click changes it. Nothing here touches the disk, a process or
+/// the native editor: work goes into `jobs`, and `window.blood` runs it.
+namespace kokumi
+
+/// A file on screen. Global files and the audit guide have no `root`; the overview has neither part.
+@derive(std.Json, Eq)
+pub struct Target { pub root: str = "", pub path: str = "" }
+
+pub const GUIDE_PATH: str = "kokumi/audit.md"
+
+/// An edit that is not published yet. `base` is the text it started from.
+@derive(std.Json, Eq)
+pub struct Draft {
+    pub at: Target
+    pub oid: str = ""
+    pub base: str
+    pub text: str
+    /// The audit the text came from, by its number in the history, or 0.
+    pub from: i64 = 0
+}
+
+/// A pull request opened from here, until its text reaches the default branch.
+@derive(std.Json, Eq)
+pub struct Pull { pub at: Target, pub text: str, pub url: str }
+
+/// The columns, the way the person left them.
+@derive(std.Json, Copy, Eq)
+pub struct Panes {
+    pub side: f32 = 256.0
+    pub hidden: bool = false
+    /// The conversation, or 0 while nobody has changed it.
+    pub talk: f32 = 0.0
+}
+
+/// A column the person can make wider.
+@derive(Copy, Eq, Show)
+pub enum Column { Side, Talk }
+
+/// What survives closing the app.
+@derive(std.Json, Eq)
+pub struct Kept { pub drafts: Vec<Draft> = [], pub pulls: Vec<Pull> = [], pub panes: Panes = Panes {} }
+
+/// What fills the window next to the sidebar. `File` is also the overview.
+@derive(Copy, Eq, Show)
+pub enum Page { File, Settings, History }
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Edit, Diff, Audit }
+
+/// A list that opens over the conversation: the models, or the other conversations of the file.
+@derive(Copy, Eq, Show)
+pub enum Menu { None, Models, Talks }
+
+/// What Claude is doing with a file, for the sidebar.
+@derive(Copy, Eq, Show)
+pub enum Pulse { None, Working, Answered, Failed }
+
+/// What the diff tab compares.
+@derive(Copy, Eq, Show)
+pub enum Compare { Mine, Disk, Pair }
+
+@derive(Copy)
+pub enum Dialog {
+    None
+    Publish
+    /// The pull requests of a change to many files.
+    PublishLot
+    Discard
+    Adopt
+    /// Deletes one audit from the history.
+    Forget { id: i64 }
+}
+
+/// `Busy` is for something that has not ended: its answer takes the place of the notice.
+@derive(Copy, Eq, Show)
+pub enum Tone { Good, Bad, Busy }
+
+pub struct Toast {
+    pub tone: Tone
+    pub text: str
+    pub url: str = ""
+    /// The parts of a long job, and how many of them are done.
+    pub steps: Vec<str> = []
+    pub done: u64 = 0
+}
+
+/// Work for a child process. `kind` tells `finish` what to do with the answer.
+pub enum Work {
+    Scan { fetch: bool, turn: u64 }
+    Publish { root: str, changes: Vec<Change> }
+    Protect { root: str }
+    Save { at: Target, text: str }
+    Setup
+    Open
+    /// Asks whether a pull request is still open.
+    Watch { url: str }
+}
+
+pub struct Job { pub work: Work, pub args: Vec<str>, pub input: str = "" }
+
+pub enum Msg {
+    Go { at: Target }
+    Show { tab: Tab }
+    OpenSettings
+    /// The history of one file, or of every file.
+    OpenHistory { of: Option<Target> }
+    ToggleSide
+    /// The person is dragging the edge of a column. `end` says they let go.
+    Resize { column: Column, to: f32, end: bool }
+    Pick { compare: Compare }
+    Edited
+    Command
+    Tick
+    Refresh
+    Focused { on: bool }
+    NewFile { root: str, path: str }
+    Unify { root: str }
+    UseDisk
+    KeepMine
+    ForgetPull
+    AskDiscard
+    Discard
+    AskPublish
+    FocusTitle
+    Title { text: str }
+    Body { text: str }
+    Direct
+    Publish
+    Save
+    RunAudit
+    /// Starts over with an empty conversation about the file on screen.
+    NewTalk
+    /// The person is typing in the conversation.
+    Ask { text: str }
+    Send
+    StopAudit
+    Retry
+    /// Opens a finding and shows its change, or closes it again.
+    PickFinding { ix: u64 }
+    /// Shows the next change of the same finding.
+    NextChange { ix: u64 }
+    /// Marks a finding as done, or not done.
+    Check { ix: u64 }
+    OpenAll
+    /// Lists the findings of an earlier answer.
+    ListTurn { ix: u64 }
+    StepFinding { down: bool }
+    /// Keeps or leaves out one change of the proposal.
+    Keep { block: u64 }
+    UseProposal
+    /// Uses the proposal and goes straight to saving it, or to its pull request.
+    UseAndSave
+    /// Uses the proposal over an edit made after asking for it.
+    UseAnyway
+    /// Asks for the proposal again, on the text the file has now.
+    AskAgain
+    UndoProposal
+    /// Gives the conversation on screen full access, or takes it away.
+    Full
+    /// Starts the change to many files again.
+    NewLot
+    RunLot
+    StopLot
+    RetryItem { ix: u64 }
+    /// Includes a file of the list, or leaves it out.
+    PickItem { ix: u64 }
+    /// Shows the change of a file inside the list.
+    OpenItem { ix: u64 }
+    AskPublishLot
+    PublishLot
+    Open { url: str }
+    /// Changes one setting.
+    Set { tweak: Tweak }
+    /// Asks for a folder: a new place to look for repos, or the one of the globals.
+    AskFolder { globals: bool }
+    ShowArchived { on: bool }
+    OpenSession { id: i64 }
+    Shelve { id: i64, on: bool }
+    AskForget { id: i64 }
+    Forget
+    /// Opens a list, or closes it if it is the one that is open.
+    Toggle { menu: Menu }
+    AskAdopt
+    Adopt { github: bool }
+    Repair { path: str }
+    /// Runs one command on the globals repo: `commit-globals`, `push-globals` or `remote`.
+    Sync { command: str }
+    CloseDialog
+    CloseToast
+}
+
+pub struct State {
+    pub snap: Snapshot = Snapshot {}
+    pub loaded: bool = false
+    pub scanning: bool = false
+    /// Counts what Kokumi wrote. A scan that started before the last write shows an older world.
+    pub turn: u64 = 0
+    /// Child processes that have not answered yet. The window keeps this up to date.
+    pub running: u64 = 0
+    pub scan_error: str = ""
+    pub auto_fetch: bool = true
+    pub at: Target = Target {}
+    pub page: Page = .File
+    pub panes: Panes = Panes {}
+    /// The column being dragged.
+    pub dragging: Option<Column> = .None
+    /// The height of the box where the person writes to Claude.
+    pub ask_h: f32 = 44.0
+    /// The caret should go to that box.
+    pub focus_ask: bool = false
+    /// The list that is open.
+    pub menu: Menu = .None
+    /// The settings, with the values Kokumi fills in, and why they could not be read or changed.
+    pub config: Config = Config {}
+    pub config_error: str = ""
+    pub home: str = ""
+    /// Changes to the settings that the window must write.
+    pub tweaks: Vec<Tweak> = []
+    /// The folder panel to show. `true` is for the globals.
+    pub ask_folder: Option<bool> = .None
+    /// The history, and what the window must do with it.
+    pub past: Vec<Session> = []
+    pub past_of: Option<Target> = .None
+    pub archived: bool = false
+    pub notes: Vec<Note> = []
+    /// Why the history cannot be used, or "", and whether the window should try again on its own.
+    pub history_error: str = ""
+    pub history_retry: bool = false
+    /// `config.json` may say something else by now.
+    pub reread: bool = false
+    pub tab: Tab = .Edit
+    pub compare: Compare = .Mine
+    pub drafts: Vec<Draft> = []
+    pub pulls: Vec<Pull> = []
+    pub chats: Vec<Chat> = []
+    /// The change to many files.
+    pub lot: Lot = Lot {}
+    /// Numbers the sessions of the changes to many files.
+    runs: u64 = 0
+    /// The files of the list whose change is in what is being saved from another screen.
+    carrying: Vec<Target> = []
+    /// What the window must do with the processes of the conversations.
+    pub wires: Vec<Wire> = []
+    /// Claude Code processes that are open. The window keeps this up to date.
+    pub calls: u64 = 0
+    /// One of them is closing down.
+    pub leaving: bool = false
+    pub dialog: Dialog = .None
+    pub title: str = ""
+    pub body: str = ""
+    pub direct: bool = false
+    /// Whether the open repo takes direct pushes; asked when the publish dialog opens.
+    pub protection: Protection = .Unknown
+    pub saving: bool = false
+    pub toast: Option<Toast> = .None
+    /// What a command on the globals is doing. Apart from `toast`, so another notice does not hide it.
+    pub job: Option<Toast> = .None
+    pub jobs: Vec<Job> = []
+    /// Drafts or pull requests changed since they were last written to disk.
+    pub dirty: bool = false
+    pub rows: Vec<Row> = []
+    /// The changes of the proposal on screen, and the ones each finding explains.
+    pub blocks: Vec<Block> = []
+    pub links: Vec<Vec<u64>> = []
+    /// What those three came from.
+    drawn: Drawn = Drawn {}
+    /// The change the window must scroll to.
+    pub reveal: Option<u64> = .None
+    pub dark: bool = true
+}
+
+pub fn Snapshot.repo(s: Snapshot, root: str) -> Option<view Repo> {
+    for i in 0..s.repos.len() { if s.repos[i].root == root { return .Some(s.repos[i]) } }
+    .None
+}
+
+pub fn Snapshot.global(s: Snapshot, path: str) -> Option<view GlobalDoc> {
+    for i in 0..s.globals.docs.len() { if s.globals.docs[i].path == path { return .Some(s.globals.docs[i]) } }
+    .None
+}
+
+/// Keeps what the last fetch said, which a scan of the disk alone does not know.
+fn Snapshot.recall_fetch(mut s: Snapshot, from_scan: Snapshot) {
+    // A repo that was not there has never been compared with GitHub.
+    s.fetched = from_scan.fetched && (s.repos.find_index { r => r.has_remote && from_scan.repo(r.root).is_none() }).is_none()
+    for i in 0..s.repos.len() {
+        if from_scan.repo(s.repos[i].root) is .Some(r) { s.repos[i].fetch_error = r.fetch_error.clone() }
+    }
+}
+
+/// How many repos could not be brought up to date.
+pub fn State.old_repos(s: State) -> u64 { [r.root.len() for r in s.snap.repos if !r.fetch_error.is_empty()].len() }
+
+pub fn Target.is_overview(t: Target) -> bool { t.path.is_empty() }
+
+/// What a file says without the draft: the default branch, or the disk when there is no remote.
+pub fn Snapshot.original(s: Snapshot, at: Target) -> str {
+    if at.root.is_empty() {
+        if at.path == GUIDE_PATH { return s.guide.clone() }
+        return if s.global(at.path) is .Some(g) { g.text.clone() } else { "" }
+    }
+    let .Some(r) = s.repo(at.root) else { return "" }
+    let .Some(d) = r.doc(at.path) else { return "" }
+    if !r.has_remote && !(d.drift is .Same) && d.link.is_empty() { d.local.clone() } else { r.text_of(d) }
+}
+
+pub fn State.draft_at(s: State, at: Target) -> Option<u64> { s.drafts.find_index { d => d.at == at } }
+
+/// What the agents on this Mac read from a file: like `text_at`, and the disk when only the disk has it.
+fn State.reading(s: State, at: Target) -> str {
+    if s.draft_at(at).is_none() {
+        if s.snap.repo(at.root) is .Some(r) { if r.doc(at.path) is .Some(d) { if d.drift is .OnlyOnDisk { return d.local.clone() } } }
+    }
+    s.text_at(at)
+}
+
+/// The text on screen for a file: the draft, or the original.
+pub fn State.text_at(s: State, at: Target) -> str {
+    if s.draft_at(at) is .Some(i) { s.drafts[i].text.clone() } else { s.snap.original(at) }
+}
+
+/// The file changed under the draft, so publishing it would undo someone's work.
+pub fn State.is_stale(s: State, at: Target) -> bool {
+    if s.scanning { return false }
+    if s.draft_at(at) is .Some(i) { s.drafts[i].base != s.snap.original(at) } else { false }
+}
+
+/// The agent no longer reads the copy in the globals repo.
+pub fn GlobalDoc.lost_link(g: GlobalDoc, ready: bool) -> bool {
+    ready && (g.state is .File || g.state is .Absent && !g.kept.is_empty())
+}
+
+/// A global file that was never in the globals repo, so no link was broken.
+pub fn GlobalDoc.never_kept(g: GlobalDoc) -> bool { g.state is .File && g.kept.is_empty() }
+
+/// Why the file on screen cannot be edited, or "".
+pub fn State.locked(s: State, at: Target) -> str {
+    if at.root.is_empty() {
+        if s.snap.global(at.path) is .Some(g) {
+            if g.state is .Elsewhere { return "Es un enlace a un archivo que Kokumi no maneja." }
+            if !g.problem.is_empty() { return g.problem.clone() }
+            if g.lost_link(s.snap.globals.ready) { return if g.never_kept() { "Guárdalo en tu repo de globales para editarlo aquí." } else { "Repara el enlace para volver a editarlo aquí." } }
+        }
+        return ""
+    }
+    let .Some(r) = s.snap.repo(at.root) else { return "Este repo ya no está en la lista." }
+    if r.doc(at.path) is .Some(d) {
+        if !d.problem.is_empty() { return d.problem.clone() }
+        if !d.link.is_empty() { return "Es un enlace a ${import_target(d.path, d.link)}. Edita ese archivo y cambian los dos." }
+    }
+    ""
+}
+
+/// The files of a repo: those it has, and new ones that only exist as a draft.
+pub fn State.files(s: State, r: Repo) -> Vec<str> {
+    let out = [d.path.clone() for d in r.docs]
+    for d in s.drafts { if d.at.root == r.root && !out.contains(d.at.path) { out.push(d.at.path.clone()) } }
+    out
+}
+
+/// The drafts of a repo that would change something.
+pub fn State.changes(s: State, root: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for d in s.drafts {
+        if d.at.root != root || d.text == d.base || !s.locked(d.at).is_empty() { continue }
+        let mode = "100644"
+        if s.snap.repo(root) is .Some(r) { if r.doc(d.at.path) is .Some(doc) { mode = doc.mode.clone() } }
+        out.push(Change { path: d.at.path.clone(), oid: d.oid.clone(), mode, text: d.text.clone() })
+    }
+    out
+}
+
+fn State.oid(s: State, at: Target) -> str {
+    let .Some(r) = s.snap.repo(at.root) else { return "" }
+    if r.doc(at.path) is .Some(d) { d.oid.clone() } else { "" }
+}
+
+/// Records what a file should say. A text equal to the original is not a draft.
+pub fn State.write(mut s: State, at: Target, text: str) {
+    s.dirty = true
+    if s.draft_at(at) is .Some(i) {
+        if s.drafts[i].base == text && s.snap.original(at) == text { let _ = s.drafts.try_remove(i) } else { s.drafts[i].text = text.clone() }
+        return
+    }
+    let base = s.snap.original(at)
+    if base == text { return }
+    let oid = s.oid(at)
+    s.drafts.push(Draft { at: at.clone(), oid, base, text: text.clone() })
+}
+
+fn State.say(mut s: State, tone: Tone, text: str) { s.toast = .Some(Toast { tone, text: s.short(text) }) }
+
+/// A message with the paths the way people write them.
+fn State.short(s: State, text: str) -> str { if s.home.is_empty() { text.clone() } else { text.replace("${s.home}/", "~/") } }
+
+/// Asks for a new scan unless one is already on its way.
+pub fn State.scan(mut s: State, fetch: bool) {
+    if s.scanning { return }
+    s.scanning = true
+    let args: Vec<str> = ["scan"]
+    if fetch { args.push("--fetch") }
+    s.jobs.push(Job { work: .Scan { fetch, turn: s.turn }, args })
+}
+
+/// Reads everything again after Kokumi wrote something, without waiting for a scan already running.
+fn State.rescan(mut s: State) { s.look_again(false) }
+
+fn State.look_again(mut s: State, fetch: bool) {
+    s.turn += 1
+    s.scanning = false
+    s.scan(fetch)
+}
+
+/// Runs a command on the globals. `text` says what is going on until it answers.
+fn State.setup(mut s: State, move args: Vec<str>, text: str, steps: Vec<str>) {
+    if s.saving { return }
+    s.saving = true
+    s.toast = .None
+    s.job = .Some(Toast { tone: .Busy, text: text.clone(), steps: steps.clone() })
+    s.jobs.push(Job { work: .Setup, args })
+}
+
+/// Applies one message. The window has already put the editor's text in the state for `Edited`.
+pub fn State.on(mut s: State, move msg: Msg) {
+    // Whatever else the person does closes the list. What the window sends on its own does not.
+    if !(s.menu is .None || msg is .Set { .. } || msg is .Toggle { .. } || msg is .Tick || msg is .Edited || msg is .Focused { .. } || msg is .Refresh) { s.menu = .None }
+    match move msg {
+        .Go { at } => {
+            s.page = .File
+            if s.at != at {
+                s.compare = .Mine
+                if s.toast is .Some(t) { if t.tone is .Good { s.toast = .None } }
+            }
+            let listed = s.page is .File && s.at.is_lot()
+            s.at = at
+            if !s.has_pair() && s.compare is .Pair { s.compare = .Mine }
+            if s.at.is_lot() {
+                if s.chat_at(s.at).is_none() { s.new_lot() }
+                s.tab = .Audit
+            }
+            if s.tab is .Audit && s.chat_at(s.at).is_none() { s.tab = .Edit }
+            if listed { if s.lot_item(s.at) is .Some(n) { if s.lot_chat(s.lot.items[n]).is_some() { s.tab = .Audit; s.lot.items[n].seen = true } } }
+        }
+        .Show { tab } => {
+            if tab is .Audit && s.chat_at(s.at).is_none() {
+                if !s.can_talk() { return }
+                let at = s.at.clone()
+                s.begin(at, false, true)
+                s.focus_ask = true
+            }
+            s.tab = tab
+            if tab is .Diff && s.compare is .Mine && s.draft_at(s.at).is_none() {
+                if s.differs_on_disk() { s.compare = .Disk } else if s.has_pair() { s.compare = .Pair }
+            }
+        }
+        // A column may go away while it is being dragged, and then nobody says that the drag ended.
+        .OpenSettings => { s.page = .Settings; s.config_error = ""; s.reread = true; s.dragging = .None }
+        .OpenHistory { of } => { s.page = .History; s.past_of = of; s.archived = false; s.dragging = .None }
+        .ToggleSide => { s.panes.hidden = !s.panes.hidden; s.dirty = true; s.dragging = .None }
+        .Resize { column, to, end } => {
+            match column {
+                .Side => s.panes.side = std.num.max<f32>(SIDE_MIN, std.num.min<f32>(SIDE_MAX, to))
+                .Talk => s.panes.talk = std.num.max<f32>(TALK_MIN, to)
+            }
+            s.dragging = if end { .None } else { .Some(column) }
+            if end { s.dirty = true }
+        }
+        .Pick { compare } => s.compare = compare
+        .Edited | .Tick | .FocusTitle => ()
+        .Command => s.main_action()
+        .Refresh => s.scan(true)
+        .Focused { on } => if on && s.loaded { s.scan(false) }
+        .NewFile { root, path } => {
+            s.page = .File
+            s.at = Target { root, path }
+            s.tab = .Edit
+            let at = s.at.clone()
+            s.write(at, "# ${base_name(at.path)}\n")
+        }
+        .Unify { root } => {
+            let agents = Target { root: root.clone(), path: "AGENTS.md" }
+            let claude = Target { root, path: "CLAUDE.md" }
+            let text = s.text_at(claude)
+            s.write(agents, text)
+            s.write(claude, "@AGENTS.md\n")
+            s.page = .File
+            s.at = agents
+            s.tab = .Edit
+        }
+        .UseDisk => {
+            let at = s.at.clone()
+            let disk = if s.snap.repo(at.root) is .Some(r) { if r.doc(at.path) is .Some(d) { if d.behind { d.merged.clone() } else { d.local.clone() } } else { "" } } else { "" }
+            if disk.is_empty() { return }
+            s.write(at, disk)
+            s.compare = .Mine
+        }
+        .ForgetPull => {
+            let at = s.at.clone()
+            s.pulls.retain { p => p.at != at }
+            s.dirty = true
+        }
+        .KeepMine => {
+            let at = s.at.clone()
+            if !s.locked(at).is_empty() { return }
+            if s.draft_at(at) is .Some(i) {
+                let base = s.snap.original(at)
+                let oid = s.oid(at)
+                s.drafts[i].base = base
+                s.drafts[i].oid = oid
+                s.dirty = true
+            }
+        }
+        .AskDiscard => if !s.saving { s.dialog = .Discard }
+        .Discard => {
+            s.dialog = .None
+            if s.saving { return }
+            if s.draft_at(s.at) is .Some(i) { let _ = s.drafts.try_remove(i); s.dirty = true }
+            // The proposal that was in the draft waits again, as if it had not been used.
+            let at = s.at.clone()
+            if s.chat_at(at) is .Some(i) { if !s.chats[i].busy { let _ = s.take_back(i) } }
+        }
+        .AskPublish => s.ask_publish()
+        .Title { text } => s.title = text
+        .Body { text } => s.body = text
+        .Direct => s.direct = !s.direct && s.protection is .Open
+        .Publish => {
+            let root = s.at.root.clone()
+            let changes = s.changes(root)
+            if s.saving || changes.is_empty() || s.title.trim().is_empty() { return }
+            let req = PublishRequest { root: root.clone(), title: s.title.clone(), body: s.body.clone(), changes: changes.clone(), direct: s.direct }
+            s.saving = true
+            s.carry(root, [c.path.clone() for c in changes])
+            s.jobs.push(Job { work: .Publish { root, changes }, args: ["publish"], input: std.json.encode(req) })
+        }
+        .Save => { let at = s.at.clone(); s.save(at) }
+        .RunAudit => s.audit()
+        .NewTalk => {
+            if !s.can_talk() { return }
+            let at = s.at.clone()
+            if s.chat_at(at) is .Some(i) { if s.chats[i].busy { return } }
+            s.begin(at, false, true)
+            s.tab = .Audit
+            s.focus_ask = true
+        }
+        .Ask { text } => if s.chat_at(s.at) is .Some(i) { s.chats[i].ask = text; s.focus_ask = true }
+        .Send => {
+            let at = s.at.clone()
+            if s.chat_at(at) is .Some(i) {
+                let ask = s.chats[i].ask.trim().clone()
+                if ask.is_empty() || s.chats[i].busy || !s.can_ask(at) || at.is_lot() && !s.lot_is_free() { return }
+                s.chats[i].ask = ""
+                s.send(at, ask)
+            }
+        }
+        .StopAudit => {
+            let at = s.at.clone()
+            if s.chat_at(at) is .Some(i) {
+                if !s.chats[i].busy { return }
+                s.cut(i)
+                s.advance_lot()
+            }
+        }
+        .Retry => {
+            let at = s.at.clone()
+            if s.chat_at(at) is .Some(i) {
+                if s.chats[i].busy { return }
+                if s.chats[i].turns.is_empty() || !s.can_ask(at) || at.is_lot() && !s.lot_is_free() { return }
+                let last = s.chats[i].turns.len() - 1
+                let ask = s.chats[i].turns[last].ask.clone()
+                // What it did before failing stays in sight, and Claude is told about it.
+                if s.chats[i].turns[last].did.is_empty() { let _ = s.chats[i].turns.try_remove(last) }
+                s.send(at, ask)
+            }
+        }
+        .PickFinding { ix } => if s.chat_at(s.at) is .Some(i) {
+            if s.chats[i].picked == .Some(ix) { s.chats[i].picked = .None; return }
+            s.chats[i].step = 0
+            s.chats[i].picked = .Some(ix)
+            s.reveal_change(ix, 0)
+        }
+        .NextChange { ix } => if s.chat_at(s.at) is .Some(i) {
+            s.chats[i].step = if s.chats[i].picked == .Some(ix) { s.chats[i].step + 1 } else { 0 }
+            s.chats[i].picked = .Some(ix)
+            s.reveal_change(ix, s.chats[i].step)
+        }
+        .Check { ix } => {
+            let at = s.at.clone()
+            let .Some(i) = s.chat_at(at) else { return }
+            let .Some(j) = s.chats[i].answer() else { return }
+            if s.chats[i].turns[j].done.contains(ix) { s.chats[i].turns[j].done.retain { x => x != ix } }
+            else {
+                s.chats[i].turns[j].done.push(ix)
+                if s.chats[i].picked == .Some(ix) { s.chats[i].picked = .None }
+            }
+            s.notes.push(.Keep { at })
+        }
+        .OpenAll => if s.chat_at(s.at) is .Some(i) { s.chats[i].wide = !s.chats[i].wide; s.chats[i].picked = .None }
+        .ListTurn { ix } => if s.chat_at(s.at) is .Some(i) {
+            if s.chats[i].listed.contains(ix) { s.chats[i].listed.retain { x => x != ix } } else { s.chats[i].listed.push(ix) }
+        }
+        .StepFinding { down } => if s.chat_at(s.at) is .Some(i) {
+            let n = s.links.len()
+            if n == 0 { return }
+            let next = if s.chats[i].picked is .Some(p) { if down { std.num.min(p + 1, n - 1) } else if p == 0 { 0 } else { p - 1 } } else { 0 }
+            if s.chats[i].picked != .Some(next) { s.on(.PickFinding { ix: next }) }
+        }
+        .Keep { block } => if s.chat_at(s.at) is .Some(i) {
+            if s.chats[i].busy { return }
+            if s.chats[i].off.contains(block) { s.chats[i].off.retain { b => b != block } } else { s.chats[i].off.push(block) }
+            s.write_down(i)
+        }
+        .UseProposal => if !s.moved(s.at) { s.use_and_show() }
+        .UseAndSave => if !s.moved(s.at) { let at = s.at.clone(); if s.accept(at) { s.main_action() } }
+        .UseAnyway => s.use_and_show()
+        .AskAgain => {
+            let at = s.at.clone()
+            if s.chat_at(at) is .Some(i) { if !s.chats[i].busy && s.can_ask(at) { s.send(at, "Cambié el archivo. Rehaz tu propuesta sobre el texto que tiene ahora, sin deshacer lo que escribí.") } }
+        }
+        .UndoProposal => {
+            let at = s.at.clone()
+            if s.chat_at(at) is .Some(i) {
+                // A save already on its way would write what this takes back.
+                if s.saving || s.moved(at) || s.chats[i].busy { return }
+                let .Some(old) = s.take_back(i) else { return }
+                s.write(at, old.text)
+                if s.draft_at(at) is .Some(d) { s.drafts[d].from = old.from }
+                s.tab = .Audit
+            }
+        }
+        .Full => if s.chat_at(s.at) is .Some(i) {
+            if !s.chats[i].busy && s.can_have_all(s.at) {
+                s.chats[i].full = !s.chats[i].full
+                // The process that had it, and what it left running, close now and not when it is idle.
+                if !s.chats[i].full { s.wires.push(.Stop { at: s.at.clone(), same: true }) }
+            }
+        }
+        .NewLot => if s.lot_is_free() && !running(s) { s.new_lot() }
+        .RunLot => { let those = s.lot_in([.Planned, .Failed, .Stopped]); s.run_lot(those) }
+        .StopLot => s.stop_lot()
+        .RetryItem { ix } => if ix < s.lot.items.len() { s.run_lot([ix]) }
+        .PickItem { ix } => if ix < s.lot.items.len() { 
+            if s.lot.items[ix].problem.is_empty() { s.lot.items[ix].on = !s.lot.items[ix].on; s.lot.items[ix].out = !s.lot.items[ix].on }
+            if !s.lot.items[ix].on && s.lot.items[ix].stage is .Waiting { s.lot.items[ix].stage = .Planned }
+        }
+        .OpenItem { ix } => if ix < s.lot.items.len() {
+            s.lot.open = if s.lot.open == .Some(ix) { .None } else { .Some(ix) }
+            s.lot.items[ix].seen = true
+        }
+        .AskPublishLot => s.ask_publish_lot()
+        .PublishLot => s.publish_lot()
+        .Open { url } => {
+            // The notice that offered it has done its part.
+            if s.toast is .Some(t) { if t.url == url { s.toast = .None } }
+            s.jobs.push(Job { work: .Open, args: ["open", url] })
+        }
+        .Set { tweak } => {
+            s.config_error = ""
+            // The name Claude Code gave is the one of the model that answered until now.
+            if tweak is .Model { .. } { for i in 0..s.chats.len() { s.chats[i].model = "" } }
+            s.tweaks.push(tweak)
+        }
+        .Toggle { menu } => s.menu = if s.menu == menu { .None } else { menu }
+        .AskFolder { globals } => s.ask_folder = .Some(globals)
+        .ShowArchived { on } => s.archived = on
+        .OpenSession { id } => s.notes.push(.Open { id })
+        .Shelve { id, on } => s.notes.push(.Shelve { id, on })
+        .AskForget { id } => s.dialog = .Forget { id }
+        .Forget => if s.dialog is .Forget { id } { s.dialog = .None; s.forget(id) }
+        .AskAdopt => s.dialog = .Adopt
+        .Adopt { github } => {
+            s.dialog = .None
+            s.setup(if github { ["adopt", "--github"] } else { ["adopt"] }, "Guardando tus globales en un repo", adopt_steps(github))
+        }
+        .Repair { path } => s.setup(["repair", path], "Dejando el enlace en su lugar…", [])
+        .Sync { command } => s.setup([command.clone()], if command == "remote" { "Creando el repo privado en GitHub…" } else if command == "push-globals" { "Subiendo a GitHub…" } else { "Guardando la versión…" }, [])
+        .CloseDialog => if !s.saving { s.dialog = .None }
+        .CloseToast => s.toast = .None
+    }
+}
+
+/// Brings one of the changes a finding explains into view.
+fn State.reveal_change(mut s: State, ix: u64, step: u64) {
+    if ix < s.links.len() { if !s.links[ix].is_empty() { s.reveal = .Some(s.links[ix][step % s.links[ix].len()]) } }
+}
+
+/// Puts the review back as it was before the last proposal was used. The draft is up to the caller.
+fn State.take_back(mut s: State, i: u64) -> Option<Undo> {
+    let .Some(old) = s.chats[i].undo.clone() else { return .None }
+    s.chats[i].base = old.base.clone()
+    s.chats[i].proposed = .Some(old.proposed.clone())
+    s.chats[i].off = old.off.clone()
+    s.chats[i].used = old.used.clone()
+    // Only the marks that using it added: the person may have made others since.
+    if s.chats[i].answer() is .Some(j) { s.chats[i].turns[j].done.retain { x => !old.marked.contains(x) } }
+    s.chats[i].undo = .None
+    s.write_down(i)
+    .Some(old)
+}
+
+/// Stops an answer that is on its way.
+fn State.cut(mut s: State, i: u64) {
+    let at = s.chats[i].at.clone()
+    s.chats[i].end(STOPPED)
+    s.write_down(i)
+    // It may have changed something before.
+    if s.chats[i].full { s.rescan() }
+    s.wires.push(.Stop { at, same: true })
+}
+
+/// Only a conversation about a global file can have full access: it has no repo that says how far
+/// to go. Inside a repo, whoever wrote its files could tell Claude what to run.
+pub fn State.can_have_all(s: State, at: Target) -> bool {
+    if s.chat_at(at) is .Some(i) { at.root.is_empty() && !at.is_lot() && at.path != GUIDE_PATH && !s.chats[i].task } else { false }
+}
+
+/// Brings what the history says about a conversation up to date.
+fn State.write_down(mut s: State, i: u64) {
+    let at = s.chats[i].at.clone()
+    if s.chats[i].answer().is_some() { s.notes.push(.Keep { at }) }
+}
+
+/// Closes a conversation. What the history still has to learn about it goes along.
+fn State.let_go(mut s: State, i: u64) {
+    let at = s.chats[i].at.clone()
+    let n = s.notes.len()
+    s.notes.retain { x => if x is .Keep { at: of } { of != at } else { true } }
+    if s.notes.len() < n { s.notes.push(.Write { chat: s.chats[i].clone() }) }
+    if s.lot_item(at) is .Some(n) { if s.lot_chat(s.lot.items[n]).is_some() && s.chats[i].session > 0 { s.lot.items[n].session = s.chats[i].session } }
+    s.wires.push(.Stop { at, same: false })
+    let _ = s.chats.try_remove(i)
+}
+
+/// Whether Claude can be asked about a file. Says why when it cannot.
+fn State.can_ask(mut s: State, at: Target) -> bool {
+    let why = s.locked(at)
+    if why.is_empty() { return true }
+    s.say(.Bad, why)
+    false
+}
+
+/// Deletes an audit from the history, along with the conversation if it is open.
+fn State.forget(mut s: State, id: i64) {
+    if (s.chats.find_index { c => c.session == id }) is .Some(i) {
+        if s.chats[i].busy { s.say(.Bad, "Claude está contestando en este chat. Detenlo antes de eliminarlo."); return }
+        if s.chats[i].at.is_lot() && !s.lot_is_free() { s.say(.Bad, "Hay cambios en lote en marcha. Espera o detenlos antes de eliminarlos."); return }
+        let at = s.chats[i].at.clone()
+        s.wires.push(.Stop { at: at.clone(), same: false })
+        let _ = s.chats.try_remove(i)
+        if at.is_lot() { s.lot = Lot {}; s.chats.push(Chat { at: at.clone() }) }
+        else if s.at == at && s.tab is .Audit { s.tab = .Edit }
+    }
+    for d in 0..s.drafts.len() { if s.drafts[d].from == id { s.drafts[d].from = 0; s.dirty = true } }
+    for c in 0..s.chats.len() { if s.chats[c].undo.clone() is .Some(u) { if u.from == id { u.from = 0; s.chats[c].undo = .Some(u) } } }
+    s.notes.push(.Forget { id })
+}
+
+/// Shows an audit from the history, ready to go on with it.
+pub fn State.reopen(mut s: State, id: i64, at: Target, move told: Told) {
+    if at.is_lot() && !s.lot_is_free() { s.say(.Bad, "Hay cambios en lote en marcha. Espera o detenlos antes de abrir otros."); return }
+    let ask = ""
+    if s.chat_at(at) is .Some(i) {
+        if s.chats[i].session != id {
+            if s.chats[i].busy { s.say(.Bad, "Claude está contestando sobre este archivo. Espera o detenlo antes de abrir otro chat."); return }
+            // What the person was writing about this file is still theirs.
+            ask = s.chats[i].ask.clone()
+            s.let_go(i)
+        }
+    }
+    if s.chat_at(at).is_none() {
+        let Told { turns, base, proposed, off, used, before, task, talk, sent } = move told
+        s.chats.push(Chat { at: at.clone(), session: id, turns, base, proposed, off, used, before, task, talk, sent, ask })
+        // It may be the conversation of a file of the list, back after another one.
+        if s.lot_item(at) is .Some(n) { if id > 0 && s.lot.items[n].session == id { s.chats[s.chats.len() - 1].run = s.lot.items[n].run } }
+        if at.is_lot() { s.lot = Lot {}; s.fill_lot() }
+    }
+    s.on(.Go { at: at.clone() })
+    s.tab = .Audit
+}
+
+/// The audits the history screen lists.
+pub fn State.listed(s: State) -> Vec<Session> {
+    [p.clone() for p in s.past if p.archived == s.archived && (if s.past_of is .Some(of) { p.at == of } else { true })]
+}
+
+pub fn State.chat_at(s: State, at: Target) -> Option<u64> { s.chats.find_index { c => c.at == at } }
+
+/// The conversations about a file, the newest first: the ones the person keeps, and the one on
+/// screen even if it is archived.
+pub fn State.talks_of(s: State, at: Target) -> Vec<Session> {
+    let now: i64 = if s.chat_at(at) is .Some(i) { s.chats[i].session } else { 0 }
+    [p.clone() for p in s.past if p.at == at && (!p.archived || p.id == now)]
+}
+
+/// What Claude is doing with one file, or with any file of the repo `root` when `path` is empty.
+pub fn State.live(s: State, root: str, path: str) -> Pulse {
+    let out: Pulse = .None
+    for c in s.chats {
+        if c.at.root != root || !path.is_empty() && c.at.path != path { continue }
+        if c.busy { return .Working }
+        if !c.unread || out is .Failed { continue }
+        out = if c.turns.is_empty() { .Answered } else if c.turns[c.turns.len() - 1].error.is_empty() { .Answered } else { .Failed }
+    }
+    out
+}
+
+/// The file no longer says what it said when the person asked, so the proposal would undo an edit.
+pub fn State.moved(s: State, at: Target) -> bool {
+    if s.chat_at(at) is .Some(i) { s.reading(at) != s.chats[i].base } else { false }
+}
+
+/// Uses the proposal and shows it as the edit it now is, next to the button that saves it.
+fn State.use_and_show(mut s: State) {
+    let at = s.at.clone()
+    if !s.accept(at) { return }
+    s.tab = .Diff
+    s.compare = .Mine
+    s.dragging = .None
+}
+
+/// What a proposal leaves once it is used, the changes that are left out, and all of them.
+fn using(base: str, proposed: str, without: Vec<u64>) -> (str, Vec<u64>, Vec<Block>) {
+    let off = without.clone()
+    let (rows, blocks) = review_rows(base, proposed)
+    for b in headings(rows)..blocks.len() { off.push(b) }
+    (compose(base, proposed, off), off, blocks)
+}
+
+/// Puts the changes the person kept in the draft. The conversation goes on from there. Returns
+/// whether there was something to use.
+fn State.accept(mut s: State, at: Target) -> bool {
+    let .Some(i) = s.chat_at(at) else { return false }
+    if s.chats[i].busy || !s.locked(at).is_empty() { return false }
+    let .Some(proposed) = s.chats[i].proposed.clone() else { return false }
+    let old = s.reading(at)
+    let base = s.chats[i].base.clone()
+    // What did not fit on screen was never seen, so it is not used.
+    let (text, off, blocks) = using(base, proposed, s.chats[i].off)
+    if text == old { return false }
+    let from: i64 = if s.draft_at(at) is .Some(d) { s.drafts[d].from } else { 0 }
+    s.write(at, text)
+    if s.draft_at(at) is .Some(d) { s.drafts[d].from = s.chats[i].session }
+    let marked: Vec<u64> = []
+    if s.chats[i].answer() is .Some(j) {
+        let done = s.chats[i].turns[j].done.clone()
+        // A finding is dealt with once every change it asked for is in the draft.
+        if s.chats[i].turns[j].audit.clone() is .Some(a) {
+            let links = links_of(a.findings, base, proposed, blocks)
+            for x in 0..links.len() {
+                let left = [b for b in links[x] if off.contains(b)]
+                if !links[x].is_empty() && left.is_empty() && !done.contains(x) { s.chats[i].turns[j].done.push(x); marked.push(x) }
+            }
+        }
+    }
+    s.chats[i].undo = .Some(Undo { text: old.clone(), from, base, proposed, off: s.chats[i].off.clone(), marked, used: s.chats[i].used.clone() })
+    s.chats[i].used = .Some(Swap { before: old, after: text.clone() })
+    s.chats[i].base = text
+    s.chats[i].off.clear()
+    s.chats[i].proposed = .None
+    s.chats[i].picked = .None
+    s.notes.push(.Keep { at: at.clone() })
+    true
+}
+
+/// The repo has both a CLAUDE.md and an AGENTS.md next to the file on screen.
+pub fn State.has_pair(s: State) -> bool {
+    let .Some(r) = s.snap.repo(s.at.root) else { return false }
+    let other = sibling(s.at.path)
+    // A link and its target are the same file.
+    for path in [other.clone(), s.at.path.clone()] { if r.doc(path) is .Some(d) { if !d.link.is_empty() { return false } } }
+    s.files(r).contains(other) && s.files(r).contains(s.at.path)
+}
+
+pub fn sibling(path: str) -> str {
+    let dir = dir_name(path)
+    let name = if base_name(path) == "CLAUDE.md" { "AGENTS.md" } else { "CLAUDE.md" }
+    if dir.is_empty() { name } else { "$dir/$name" }
+}
+
+pub fn State.differs_on_disk(s: State) -> bool {
+    let .Some(r) = s.snap.repo(s.at.root) else { return false }
+    if r.doc(s.at.path) is .Some(d) { r.has_remote && !d.local.is_empty() } else { false }
+}
+
+/// ⌘S: whatever the main button does.
+fn State.main_action(mut s: State) {
+    if s.page is .File && s.at.is_lot() { s.ask_publish_lot(); return }
+    if !(s.page is .File) || s.at.is_overview() || s.draft_at(s.at).is_none() { return }
+    let at = s.at.clone()
+    if s.opens_pull_request() { s.ask_publish() } else { s.save(at) }
+}
+
+pub fn State.opens_pull_request(s: State) -> bool {
+    if s.snap.repo(s.at.root) is .Some(r) { r.has_remote } else { false }
+}
+
+fn State.ask_publish(mut s: State) {
+    let root = s.at.root.clone()
+    let changes = s.changes(root)
+    if changes.is_empty() { return }
+    s.title = if changes.len() == 1 { "Actualiza ${changes[0].path}" } else { "Actualiza las instrucciones de los agentes" }
+    s.body = ""
+    s.direct = false
+    s.protection = .Unknown
+    s.dialog = .Publish
+    if s.snap.repo(root) is .Some(r) {
+        if !r.slug.is_empty() { s.jobs.push(Job { work: .Protect { root: root.clone() }, args: ["protection", r.slug.clone(), r.branch.clone()] }) }
+    }
+}
+
+/// The dialog on screen starts with a title.
+fn State.asks_title(s: State) -> bool { s.dialog is .Publish || s.dialog is .PublishLot && s.lot_titled() }
+
+fn State.save(mut s: State, at: Target) {
+    // Another one is on its way, and what it carries is written down.
+    if s.saving { return }
+    let .Some(i) = s.draft_at(at) else { return }
+    s.carry(at.root, [at.path.clone()])
+    s.save_text(at, s.drafts[i].text.clone(), s.drafts[i].base.clone(), "")
+}
+
+/// Saves a text over `was`. The title is for the commit of a global file, and may be empty.
+fn State.save_text(mut s: State, at: Target, text: str, was: str, title: str) {
+    if s.saving || !s.locked(at).is_empty() { return }
+    let g = s.snap.globals.ready
+    let req = if !at.root.is_empty() {
+        SaveRequest { path: "${at.root}/${at.path}", text: text.clone(), was: was.clone() }
+    } else if at.path == GUIDE_PATH {
+        if g { SaveRequest { path: GUIDE_PATH.clone(), text: text.clone(), was: was.clone(), title: "Actualiza la guía de auditoría", global: true } }
+        else { SaveRequest { path: s.snap.guide_path.clone(), text: text.clone(), was: was.clone() } }
+    } else {
+        SaveRequest { path: at.path.clone(), text: text.clone(), was: was.clone(), title: title.clone(), global: true }
+    }
+    s.saving = true
+    s.jobs.push(Job { work: .Save { at: at.clone(), text: text.clone() }, args: ["save"], input: std.json.encode(req) })
+}
+
+fn State.audit(mut s: State) {
+    let at = s.at.clone()
+    if at.is_overview() || at.path == GUIDE_PATH || at.is_lot() || !s.can_ask(at) { return }
+    if s.chat_at(at) is .Some(i) { if s.chats[i].busy { s.tab = .Audit; return } }
+    s.begin(at, false, false)
+    s.tab = .Audit
+    s.send(at, "")
+}
+
+/// Opens a new conversation about a file. The one before stays in the history.
+fn State.begin(mut s: State, at: Target, task: bool, talk: bool) {
+    let ask = ""
+    let full = false
+    if s.chat_at(at) is .Some(i) {
+        ask = s.chats[i].ask.clone()
+        // Set on an empty conversation that is still on screen, it was for what comes now. A session
+        // of a batch never has it.
+        full = s.chats[i].full && s.chats[i].turns.is_empty() && s.tab is .Audit && s.at == at && !task
+        s.let_go(i)
+    }
+    s.chats.push(Chat { at: at.clone(), task, talk, full, ask })
+}
+
+/// Whether the person can talk with Claude about the file on screen.
+pub fn State.can_talk(s: State) -> bool {
+    s.snap.has_claude && !s.at.is_overview() && !s.at.is_lot() && s.at.path != GUIDE_PATH && s.locked(s.at).is_empty()
+}
+
+/// The line that makes the CLAUDE.md on screen load the AGENTS.md that goes with it, or "" when
+/// there is none or it already does.
+pub fn State.import_line(s: State) -> str {
+    let at = s.at
+    let there = Target { root: at.root.clone(), path: "codex/AGENTS.md" }
+    let line = "@~/.codex/AGENTS.md"
+    if at.root.is_empty() {
+        if at.path != "claude/CLAUDE.md" { return "" }
+        // A link to somewhere else may well lead back to this file.
+        let .Some(g) = s.snap.global(there.path) else { return "" }
+        if !(g.state is .Linked || g.state is .File) { return "" }
+    }
+    else {
+        if base_name(at.path) != "CLAUDE.md" { return "" }
+        there.path = import_target(at.path, "AGENTS.md")
+        line = "@AGENTS.md"
+        let .Some(r) = s.snap.repo(at.root) else { return "" }
+        if r.doc(at.path) is .Some(d) { if !d.link.is_empty() { return "" } }
+        // One that only this disk has would not be there for the others, and may be a link to this file.
+        let .Some(d) = r.doc(there.path) else { return "" }
+        if !d.link.is_empty() || !has_doc(r, there.path) || !r.has_remote && s.reading(there) == s.reading(at) { return "" }
+    }
+    if s.reading(there).trim().is_empty() { return "" }
+    for i in imports(s.reading(at)) {
+        if at.root.is_empty() && i.ends_with("codex/AGENTS.md") || import_target(at.path, i) == there.path { return "" }
+    }
+    line
+}
+
+/// Asks Claude something about a file. The question always starts from the text on screen: if the
+/// person edited it, or left out part of the proposal, Claude gets the text along with the question.
+fn State.send(mut s: State, at: Target, ask: str) {
+    if at.is_lot() { s.send_plan(ask); return }
+    let .Some(i) = s.chat_at(at) else { return }
+    let now = s.reading(at)
+    let start = now.clone()
+    if s.chats[i].base == now { if s.chats[i].proposed is .Some(p) { start = compose(now, p, s.chats[i].off) } }
+    else { s.chats[i].proposed = .None; s.chats[i].off.clear() }
+    let siblings: Vec<Change> = []
+    if s.snap.repo(at.root) is .Some(r) {
+        for path in s.files(r) {
+            if r.doc(path) is .Some(d) { if !d.link.is_empty() || !d.problem.is_empty() { continue } }
+            if path != at.path { siblings.push(Change { path: path.clone(), oid: "", text: s.reading(Target { root: at.root.clone(), path: path.clone() }) }) }
+        }
+    }
+    let reach = Reach {}
+    let live = ""
+    if at.root.is_empty() {
+        // The other global files go along: Claude has no way to open them.
+        for g in s.snap.globals.docs {
+            if g.path == at.path { live = short_live(g); continue }
+            let text = s.reading(Target { path: g.path.clone() })
+            if !text.trim().is_empty() { siblings.push(Change { path: short_live(g), oid: "", text }) }
+        }
+        reach = Reach { dirs: s.readable(), full: s.chats[i].full }
+    }
+    let req = AuditRequest { path: at.path.clone(), text: start.clone(), root: at.root.clone(), live, reach: reach.clone(), siblings, talk: s.chats[i].talk }
+    // A published change is not on the main branch yet, and Claude would take it for a rejected one.
+    let full = ask.clone()
+    if (s.pulls.find_index { p => p.at == at && p.text != now }) is .Some(p) { full.push(in_pull(s.pulls[p].text)) }
+    let whole = chat_prompt(if s.chats[i].task { TASK_GUIDE } else if s.chats[i].talk { TALK_GUIDE } else { s.snap.guide }, req, s.chats[i].turns, full)
+    // An audit that failed after doing something is asked for again from the start.
+    let line = if s.chats[i].turns.is_empty() || ask.is_empty() { whole.clone() } else { follow_up(at.path, start, start != s.chats[i].known, full) }
+    if s.chats[i].turns.is_empty() { s.chats[i].before = line_count(now) }
+    s.chats[i].base = now
+    s.chats[i].known = start
+    s.chats[i].undo = .None
+    s.chats[i].picked = .None
+    s.chats[i].busy = true
+    s.chats[i].chosen = s.config.model.clone()
+    s.chats[i].turns.push(Turn { ask: ask.clone() })
+    s.wires.push(.Say { at: at.clone(), line: message_line(line), whole: message_line(whole), reach })
+}
+
+/// One line that Claude Code printed for the conversation about `at`.
+pub fn State.hear(mut s: State, at: Target, line: [u8]) {
+    let .Some(i) = s.chat_at(at) else { return }
+    let was = s.chats[i].busy
+    let turns = s.chats[i].turns.len()
+    let did = if turns == 0 { 0 } else { s.chats[i].turns[turns - 1].did.len() }
+    s.chats[i].hear(line)
+    if !was {
+        if s.chats[i].turns.len() > turns { s.write_down(i); s.answered(at) }
+        else if turns > 0 { if s.chats[i].turns[turns - 1].did.len() > did { s.write_down(i); s.rescan() } }
+        return
+    }
+    if was && !s.chats[i].busy {
+        s.write_down(i)
+        // A question that failed leaves the list as it was.
+        if at.is_lot() && s.chats[i].turns[s.chats[i].turns.len() - 1].audit.is_some() { s.fill_lot() }
+        s.answered(at)
+    }
+}
+
+/// The process of a conversation ended or could not start.
+pub fn State.hung_up(mut s: State, at: Target, why: str) {
+    let .Some(i) = s.chat_at(at) else { return }
+    if !s.chats[i].busy { return }
+    s.chats[i].end(if why.trim().is_empty() { "Claude Code se cerró antes de terminar." } else { why.trim().clone() })
+    s.write_down(i)
+    s.answered(at)
+}
+
+/// Says that an answer arrived for a file that is not on screen.
+fn State.answered(mut s: State, at: Target) {
+    let .Some(i) = s.chat_at(at) else { return }
+    // It could have changed any file, this one too.
+    if s.chats[i].full { s.rescan() }
+    if s.lot.running {
+        if s.lot_item(at) is .Some(n) {
+            let mine = s.lot_chat(s.lot.items[n]).is_some()
+            // Nobody is about to ask here, so its process does not have to wait.
+            if mine { s.wires.push(.Stop { at: at.clone(), same: false }) }
+            s.count_lot()
+            s.advance_lot()
+            if mine { return }
+        }
+    }
+    if s.page is .File && s.at == at && s.tab is .Audit { return }
+    s.chats[i].unread = true
+    let good = s.chats[i].turns[s.chats[i].turns.len() - 1].error.is_empty()
+    if at.is_lot() { s.say(if good { .Good } else { .Bad }, if good { "Claude ya tiene la lista de los cambios en lote." } else { "Claude no pudo hacer la lista de los cambios en lote." }); return }
+    s.say(if good { .Good } else { .Bad }, if good { "Claude contestó: ${name_of(s, at)}." } else { "Claude no pudo contestar: ${name_of(s, at)}." })
+}
+
+/// Takes the answer of a finished job: what it printed, or why it failed.
+pub fn State.finish(mut s: State, move work: Work, ok: bool, out: str, err: str) {
+    let why = if err.trim().is_empty() { "El proceso terminó sin decir por qué." } else { err.trim().clone() }
+    match move work {
+        .Scan { fetch, turn } => {
+            if turn != s.turn {
+                // Too old to show, but its fetch did reach the disk, so read that.
+                if fetch && ok {
+                    s.snap.recall_fetch(std.json.decode<Snapshot>(out) ?? Snapshot {})
+                    s.rescan()
+                }
+                return
+            }
+            s.scanning = false
+            // The scan went by the file, so the settings on screen have to say the same.
+            s.reread = true
+            if !ok { s.scan_error = why; return }
+            let snap = try { std.json.decode<Snapshot>(out)? } catch { std.json.Bad { .. } => { s.scan_error = "No entendí el resultado del escaneo."; return } }
+            s.scan_error = ""
+            if !fetch { snap.recall_fetch(s.snap) }
+            let first = !s.loaded
+            s.snap = snap
+            s.loaded = true
+            s.settle()
+            if first && s.tab is .Diff { s.on(.Show { tab: .Diff }) }
+            if first && s.auto_fetch { s.scan(true) }
+            if fetch && s.snap.has_gh {
+                // Also those the history links to, which may have no notice left.
+                let urls = [p.url.clone() for p in s.pulls if p.url.contains("/pull/")]
+                for p in s.past { for l in p.links { if l.kind == "pr" && l.state == "OPEN" && !urls.contains(l.url) && urls.len() < MAX_WATCHED { urls.push(l.url.clone()) } } }
+                for url in urls { s.jobs.push(Job { work: .Watch { url: url.clone() }, args: ["pull-state", url.clone()] }) }
+            }
+        }
+        .Protect { root } => {
+            if root == s.at.root { s.protection = if ok { std.json.decode<Protection>(out) ?? .Unknown } else { .Unknown } }
+        }
+        .Publish { root, changes } => {
+            s.saving = false
+            let many = s.lot.sending.is_some()
+            if !ok { if many { s.parcel_failed(why); s.next_parcel() } else { s.say(.Bad, why) }; return }
+            let done = try { std.json.decode<Published>(out)? } catch { std.json.Bad { .. } => {
+                let odd = "No entendí la respuesta al publicar."
+                if many { s.parcel_failed(odd); s.next_parcel() } else { s.say(.Bad, odd) }
+                return
+            } }
+            if !many { s.dialog = .None }
+            let direct = done.url.contains("/commit/")
+            for c in changes {
+                let at = Target { root: root.clone(), path: c.path.clone() }
+                // Keep whatever was typed while the push ran. After a direct push the draft also stays
+                // until the next scan brings the new text, so the old one never flashes back.
+                if s.draft_at(at) is .Some(i) {
+                    if s.drafts[i].from > 0 {
+                        let kind = if direct { "commit" } else if done.url.contains("/pull/") { "pr" } else { "branch" }
+                        s.notes.push(.Link { session: s.drafts[i].from, link: Link { state: if kind == "pr" { "OPEN" } else { "" }, kind, url: done.url.clone(), commit: done.commit.clone() } })
+                        s.drafts[i].from = 0
+                    }
+                    if direct { s.drafts[i].base = c.text.clone() }
+                    else if s.drafts[i].text == c.text { let _ = s.drafts.try_remove(i) }
+                }
+                s.published(at)
+                s.pulls.retain { p => p.at != at }
+                if !direct && !done.url.is_empty() { s.pulls.push(Pull { at: at.clone(), text: c.text.clone(), url: done.url.clone() }) }
+                let by_hand = done.finish_in_browser || done.url.is_empty()
+                s.lot_sent(at, done.url, by_hand, if done.finish_in_browser && !done.note.is_empty() { "gh dijo: ${done.note}" } else { done.note.clone() }, by_hand)
+            }
+            s.dirty = true
+            if many { s.next_parcel(); return }
+            let text = if direct { "Publicado en ${done.branch}." } else if done.finish_in_browser { "Subí la rama. Termina el PR en GitHub." } else if done.url.is_empty() { done.note.clone() } else { "PR abierto." }
+            if done.finish_in_browser {
+                if !done.note.is_empty() { text = "$text gh dijo: ${done.note}" }
+                s.jobs.push(Job { work: .Open, args: ["open", done.url.clone()] })
+            }
+            s.toast = .Some(Toast { tone: .Good, text, url: done.url })
+            s.rescan()
+        }
+        .Save { at, text } => {
+            s.saving = false
+            let many = s.lot.sending.is_some()
+            if !ok { if many { s.parcel_failed(why); s.next_parcel() } else { s.say(.Bad, why) }; return }
+            if s.draft_at(at) is .Some(i) {
+                if s.drafts[i].from > 0 {
+                    let said = std.json.decode<Said>(out) ?? Said { message: "" }
+                    s.notes.push(.Link { session: s.drafts[i].from, link: Link { kind: if said.commit.is_empty() { "saved" } else { "commit" }, url: said.url.clone(), commit: said.commit.clone() } })
+                    s.drafts[i].from = 0
+                }
+                s.drafts[i].base = text
+                s.dirty = true
+            }
+            s.published(at)
+            let said = std.json.decode<Said>(out) ?? Said { message: "" }
+            let half = said.message.contains("no pude")
+            s.lot_sent(at, said.url, false, if half { said.message.clone() } else { "" }, half)
+            if many { s.next_parcel(); return }
+            s.said(out)
+            s.rescan()
+        }
+        .Setup => {
+            s.saving = false
+            s.job = .None
+            if !ok { s.say(.Bad, why) } else { s.said(out) }
+            s.rescan()
+        }
+        .Open => ()
+        .Watch { url } => {
+            let state = if ok { std.json.decode<Said>(out) ?? Said { message: "" } } else { Said { message: "" } }
+            if state.message == "MERGED" || state.message == "CLOSED" {
+                s.notes.push(.Pull { url: url.clone(), state: state.message.clone() })
+                s.pulls.retain { p => p.url != url }
+                s.dirty = true
+            }
+        }
+    }
+}
+
+/// What was used is out of the person's hands now, so there is nothing to take back.
+fn State.published(mut s: State, at: Target) {
+    if s.chat_at(at) is .Some(i) { s.chats[i].undo = .None }
+}
+
+fn State.said(mut s: State, out: str) {
+    let said = std.json.decode<Said>(out) ?? Said { message: "Listo." }
+    s.toast = .Some(Toast { tone: if said.message.contains("no pude") { .Bad } else { .Good }, text: s.short(said.message), url: said.url.clone() })
+}
+
+/// A long job says that its step number `n` begins. Returns whether the notice changed.
+pub fn State.advance(mut s: State, n: u64) -> bool {
+    let .Some(t) = s.job.clone() else { return false }
+    if n < 2 || n > t.steps.len() || t.done + 1 >= n { return false }
+    t.done = n - 1
+    s.job = .Some(t)
+    true
+}
+
+/// Drops drafts and pull requests whose text is already the original.
+fn State.settle(mut s: State) {
+    let before = s.drafts.len() + s.pulls.len()
+    for i in 0..s.drafts.len() {
+        // The draft already starts from this text, so it starts from this blob too.
+        let at = s.drafts[i].at.clone()
+        if s.drafts[i].base == s.snap.original(at) { s.drafts[i].oid = s.oid(at) }
+    }
+    let keep_drafts = [d.clone() for d in s.drafts if d.text != d.base && d.text != s.snap.original(d.at)]
+    let keep_pulls = [p.clone() for p in s.pulls if p.text != s.snap.original(p.at)]
+    for p in s.pulls { if p.text == s.snap.original(p.at) && p.url.contains("/pull/") { s.notes.push(.Pull { url: p.url.clone(), state: "MERGED" }) } }
+    s.drafts = keep_drafts
+    s.pulls = keep_pulls
+    if s.drafts.len() + s.pulls.len() != before { s.dirty = true }
+    s.review_lot()
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowKind { Same, Added, Removed, Gap, Head }
+
+/// One line of a diff. Line numbers start at 1, and 0 means the side has no such line.
+@derive(Eq)
+pub struct Row {
+    pub kind: RowKind
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub text: str = ""
+    /// The change it belongs to, from 1, in a review. 0 means none.
+    pub block: u64 = 0
+}
+
+priv const MAX_ROWS: u64 = 1200
+/// Each pull request takes one run of `gh`. The newest go first.
+priv const MAX_WATCHED: u64 = 20
+
+pub fn diff_rows(a: str, b: str) -> Vec<Row> { rows_from(diff.diff_lines(a, b), a, b, []) }
+
+/// The rows of a diff, with a heading where each of `blocks` starts.
+fn rows_from(edits: Vec<diff.Edit>, a: str, b: str, blocks: Vec<Block>) -> Vec<Row> {
+    let left = a.lines()
+    let right = b.lines()
+    let out: Vec<Row> = []
+    let next: u64 = 0
+    for h in diff.group_hunks(edits, 3) {
+        if !out.is_empty() || h.a_start > 1 || h.b_start > 1 { out.push(Row { kind: .Gap }) }
+        for e in h.edits {
+            if !(e.op is .Equal) && next < blocks.len() && e.a_start >= blocks[next].a_from && e.b_start >= blocks[next].b_from {
+                next += 1
+                out.push(Row { kind: .Head, block: next })
+            }
+            for i in 0..std.num.max(e.a_len, e.b_len) {
+                if out.len() >= MAX_ROWS { return out }
+                out.push(match e.op {
+                    .Equal => Row { kind: .Same, a: e.a_start + i + 1, b: e.b_start + i + 1, text: line_at(left, e.a_start + i) }
+                    .Delete => Row { kind: .Removed, a: e.a_start + i + 1, text: line_at(left, e.a_start + i), block: next }
+                    .Insert => Row { kind: .Added, b: e.b_start + i + 1, text: line_at(right, e.b_start + i), block: next }
+                })
+            }
+        }
+    }
+    out
+}
+
+fn line_at(lines: Vec<str>, i: u64) -> str { lines.get(i) ?? "" }
+
+/// The two texts of the diff tab, with a name for each side.
+pub fn State.sides(s: State) -> ((str, str), (str, str)) {
+    let mine = s.text_at(s.at)
+    let branch = if s.snap.repo(s.at.root) is .Some(r) { if r.has_remote { r.branch.clone() } else { "tu disco" } } else { "guardado" }
+    match s.compare {
+        .Mine => ((branch, s.snap.original(s.at)), ("tu borrador", mine))
+        .Disk => {
+            let disk = if s.snap.repo(s.at.root) is .Some(r) { if r.doc(s.at.path) is .Some(d) { d.local.clone() } else { "" } } else { "" }
+            ((branch, s.snap.original(s.at)), ("tu disco", disk))
+        }
+        .Pair => {
+            let other = Target { root: s.at.root.clone(), path: sibling(s.at.path) }
+            ((other.path.clone(), s.reading(other)), (s.at.path.clone(), s.reading(s.at)))
+        }
+    }
+}
+
+/// What a set of rows was computed from.
+@derive(Eq)
+struct Drawn { what: str = "", a: str = "", b: str = "" }
+
+/// Whether the rows on screen came from something else. If so, clears them.
+fn State.redraw(mut s: State, move d: Drawn) -> bool {
+    if s.drawn == d { return false }
+    s.drawn = move d
+    s.rows.clear()
+    s.blocks.clear()
+    s.links.clear()
+    true
+}
+
+/// Brings the diff on screen up to date. Called after every change, so drawing never has to, and
+/// does nothing when the texts are the same as before. The answer on screen counts as read.
+pub fn State.refresh_rows(mut s: State) {
+    if s.page is .File && s.tab is .Audit { if s.chat_at(s.at) is .Some(i) { s.chats[i].unread = false } }
+    if s.at.is_lot() || s.lot_item(s.at).is_some() { s.count_lot() }
+    if s.at.is_lot() {
+        let open: Option<Swap> = if s.lot.open is .Some(n) { if n < s.lot.items.len() { s.lot.items[n].pair.clone() } else { .None } } else { .None }
+        let .Some(p) = open else { let _ = s.redraw(Drawn {}); return }
+        if s.redraw(Drawn { what: "lot", a: p.before.clone(), b: p.after.clone() }) { s.rows = diff_rows(p.before, p.after) }
+        return
+    }
+    if s.tab is .Diff {
+        // What it compared with may be gone since the last scan.
+        if s.compare is .Disk && !s.differs_on_disk() || s.compare is .Pair && !s.has_pair() { s.compare = .Mine }
+        let (a, b) = s.sides()
+        if s.redraw(Drawn { what: "diff", a: a.1.clone(), b: b.1.clone() }) { s.rows = diff_rows(a.1, b.1) }
+    } else if s.tab is .Audit {
+        let .Some(i) = s.chat_at(s.at) else { let _ = s.redraw(Drawn {}); return }
+        let c = s.chats[i].clone()
+        if c.busy {
+            let (partial, started) = read_partial(c.turns[c.turns.len() - 1].raw)
+            if started {
+                if s.redraw(Drawn { what: "live", a: c.base.clone(), b: partial.proposed.clone() }) { s.rows = live_rows(c.base, partial.proposed) }
+                return
+            }
+        }
+        // Without a proposal waiting, the review shows the one that was used.
+        let shown: Option<Swap> = if c.proposed is .Some(p) { .Some(Swap { before: c.base.clone(), after: p.clone() }) } else { c.used.clone() }
+        let .Some(pair) = shown else { let _ = s.redraw(Drawn {}); return }
+        // The findings of another answer point at other changes, even in the same text.
+        if !s.redraw(Drawn { what: "${c.at.root}/${c.at.path}#${c.session}.${c.answer() ?? 0}", a: pair.before.clone(), b: pair.after.clone() }) { return }
+        let (rows, blocks) = review_rows(pair.before, pair.after)
+        let links = if c.answer() is .Some(k) { if c.turns[k].audit is .Some(a) { links_of(a.findings, pair.before, pair.after, blocks) } else { [] } } else { [] }
+        s.rows = rows
+        s.blocks = blocks
+        s.links = links
+    } else { let _ = s.redraw(Drawn {}) }
+}

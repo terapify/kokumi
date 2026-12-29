@@ -1,0 +1,55 @@
+/// The native text fields behind `native/editor.m`: the editor of the file, and the box where the
+/// person writes to Claude.
+namespace kokumi
+
+pub const FILE_TEXT: u32 = 0
+pub const ASK_TEXT: u32 = 1
+
+pub extern service Native {
+    fn wake_fd() -> i32 = "pt_wake_fd"
+    fn wake_drain() = "pt_wake_drain"
+    fn place(which: u32, x: f32, y: f32, w: f32, h: f32, shown: u32) = "pt_editor_place"
+    fn focus(which: u32) = "pt_editor_focus"
+    fn colors(which: u32, bg: u32, fg: u32, caret: u32, hint: u32, dark: u32) = "pt_editor_colors"
+    fn set_text(which: u32, text: [u8]) -> u32 = "pt_editor_set"
+    fn text_len(which: u32) -> u64 = "pt_editor_len"
+    fn copy_text(which: u32, mut out: [u8]) -> u64 = "pt_editor_copy"
+    /// The height the text needs at a given width.
+    fn tall(which: u32, w: f32) -> f32 = "pt_editor_height"
+    fn take_command() -> u32 = "pt_take_command"
+    fn dark() -> u32 = "pt_dark"
+    fn bring_forward(pid: i32) = "pt_bring_forward"
+    /// Shows the macOS panel to choose a folder and waits. Returns the length of the path, or 0.
+    fn pick_folder(start: [u8]) -> u64 = "pt_pick_folder"
+    fn picked(mut out: [u8]) -> u64 = "pt_picked"
+}
+
+/// The text in one of the native fields.
+pub fn editor_text(which: u32) -> str needs { Native } {
+    let buf = Vec.filled<u8>(Native.text_len(which), 0)
+    let n = Native.copy_text(which, mut buf)
+    if n < buf.len() { return "" }
+    try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => "" }
+}
+
+/// Asks for a folder. Returns "" when the person changes their mind.
+pub fn choose_folder(start: str) -> str needs { Native } {
+    let buf = Vec.filled<u8>(Native.pick_folder(std.bytes.of_str(start)), 0)
+    if buf.is_empty() || Native.picked(mut buf) < buf.len() { return "" }
+    try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => "" }
+}
+
+/// A shortcut pressed while the caret was in a native field. The numbers match `native/editor.m`.
+pub fn command_of(code: u32) -> Option<Msg> {
+    match code {
+        1 => .Some(.Command)
+        2 => .Some(.ToggleSide)
+        3 => .Some(.Send)
+        4 => .Some(.UseProposal)
+        5 => .Some(.StepFinding { down: false })
+        6 => .Some(.StepFinding { down: true })
+        7 => .Some(.OpenSettings)
+        8 => .Some(.Refresh)
+        _ => .None
+    }
+}

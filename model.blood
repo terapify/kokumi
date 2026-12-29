@@ -1,0 +1,228 @@
+/// What Kokumi knows about each repo and its instruction files. The command line prints these as
+/// JSON and the window reads them back, so the two always agree.
+namespace kokumi
+
+/// How the file on disk compares with the one on the default branch.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Drift {
+    Same
+    /// Changed on disk and not committed.
+    Edited
+    /// Committed, but the checked-out branch holds another version.
+    OtherBranch
+    /// On the default branch and not on disk.
+    NotOnDisk
+    /// On disk and not on the default branch.
+    OnlyOnDisk
+}
+
+/// One CLAUDE.md or AGENTS.md.
+@derive(std.Json, Eq)
+pub struct Doc {
+    pub path: str
+    /// The blob on the default branch, or "" when the branch does not have the file.
+    pub oid: str = ""
+    pub mode: str = "100644"
+    /// The text on the default branch.
+    pub text: str = ""
+    /// Where the file points when it is a symbolic link on the default branch.
+    pub link: str = ""
+    /// The text on disk, when it differs.
+    pub local: str = ""
+    pub drift: Drift = .Same
+    /// The disk started from an older version than the branch has now.
+    pub behind: bool = false
+    /// When `behind`: the disk's changes on top of the branch, or "" when they clash.
+    pub merged: str = ""
+    pub ignored: bool = false
+    /// `@imports` whose file the branch does not have.
+    pub broken: Vec<str> = []
+    /// Why the file cannot be edited here, or "".
+    pub problem: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Repo {
+    pub root: str
+    pub name: str
+    /// The ref every document is read from: `origin/main`, or `HEAD` without a remote.
+    pub base: str = ""
+    /// The default branch: `main`, `master`, `prod`.
+    pub branch: str = ""
+    /// The branch checked out on disk.
+    pub current: str = ""
+    /// `owner/repo` on GitHub, or "".
+    pub slug: str = ""
+    pub has_remote: bool = false
+    pub docs: Vec<Doc> = []
+    pub problem: str = ""
+    /// Why the last `git fetch` failed, so what is shown may be old.
+    pub fetch_error: str = ""
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Live {
+    Absent
+    /// A plain file, not managed yet, or replaced by an editor.
+    File
+    /// A link into the globals repo.
+    Linked
+    /// A link to somewhere else.
+    Elsewhere
+}
+
+/// One file every session loads: `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`.
+@derive(std.Json, Eq)
+pub struct GlobalDoc {
+    /// The path the agent reads.
+    pub live: str
+    /// The path inside the globals repo: `claude/CLAUDE.md`.
+    pub path: str
+    pub state: Live = .Absent
+    pub text: str = ""
+    /// The last committed text, or "".
+    pub committed: str = ""
+    /// What the globals repo holds, when the live file no longer points at it.
+    pub kept: str = ""
+    /// Why the file cannot be edited here, or "".
+    pub problem: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Globals {
+    pub dir: str = ""
+    /// The globals repo exists.
+    pub ready: bool = false
+    pub slug: str = ""
+    pub has_remote: bool = false
+    /// Commits that GitHub does not have.
+    pub ahead: u64 = 0
+    pub docs: Vec<GlobalDoc> = []
+    /// `~/.codex/AGENTS.override.md` exists, and Codex reads it instead of AGENTS.md.
+    pub codex_override: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct Snapshot {
+    pub repos: Vec<Repo> = []
+    pub globals: Globals = Globals {}
+    /// The instructions an audit follows, and where they live.
+    pub guide: str = ""
+    pub guide_path: str = ""
+    /// Folders macOS did not let Kokumi read.
+    pub blocked: Vec<str> = []
+    pub has_gh: bool = false
+    pub has_claude: bool = false
+    /// Whether GitHub was asked for the latest version.
+    pub fetched: bool = false
+}
+
+/// What went wrong, in words for the person using the app.
+@derive(Eq, Show)
+pub struct Oops { pub message: str }
+
+/// One file to publish. `oid` is the version the edit started from.
+@derive(std.Json, Eq)
+pub struct Change {
+    pub path: str
+    pub oid: str
+    pub mode: str = "100644"
+    pub text: str
+}
+
+@derive(std.Json, Eq)
+pub struct PublishRequest {
+    pub root: str
+    pub title: str
+    pub body: str = ""
+    pub changes: Vec<Change>
+    /// Pushes to the default branch instead of opening a pull request.
+    pub direct: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct Published {
+    pub commit: str
+    pub branch: str
+    /// The pull request, or the page that opens one.
+    pub url: str = ""
+    /// The branch is on GitHub and the person still has to open the pull request.
+    pub finish_in_browser: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Protection {
+    Open
+    Protected
+    /// GitHub could not say, so Kokumi treats the branch as protected.
+    Unknown
+}
+
+/// What Claude Code may touch, besides reading the repo it runs in.
+@derive(std.Json, Eq)
+pub struct Reach {
+    /// Other folders it may read.
+    pub dirs: Vec<str> = []
+    /// Everything the person can do with Claude Code: commands, the web, their MCP servers, writing.
+    pub full: bool = false
+    /// It plans a change to many files instead of proposing one text.
+    pub plan: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct AuditRequest {
+    /// The file under audit, for the prompt: `CLAUDE.md`.
+    pub path: str
+    pub text: str
+    /// The person started by asking for something, not with an audit.
+    pub talk: bool = false
+    /// The repo the auditor may read, or "" for a global file.
+    pub root: str = ""
+    /// Where a global file is on this Mac: `~/.codex/AGENTS.md`.
+    pub live: str = ""
+    pub reach: Reach = Reach {}
+    /// The other instruction files the same agent sees.
+    pub siblings: Vec<Change> = []
+}
+
+@derive(std.Json, Eq)
+pub struct Finding {
+    pub severity: str
+    pub title: str
+    pub detail: str
+    pub quote: str = ""
+    /// What the proposal does about it, or nothing when the text stays as it is.
+    pub edits: Vec<Swap> = []
+}
+
+/// A piece of the file and what the proposal puts there. Either one may be empty.
+@derive(std.Json, Eq)
+pub struct Swap { pub before: str = "", pub after: str = "" }
+
+/// One file that a change to many needs, and what to ask for in it.
+@derive(std.Json, Eq)
+pub struct Step {
+    /// The folder of the repo, or "" for a global file.
+    pub repo: str = ""
+    pub path: str
+    pub why: str = ""
+    pub ask: str
+}
+
+/// What Claude answers when it plans a change to many files.
+@derive(std.Json, Eq)
+pub struct Plan {
+    pub summary: str
+    /// For the pull requests.
+    pub title: str = ""
+    pub files: Vec<Step> = []
+}
+
+@derive(std.Json, Eq)
+pub struct Audit {
+    pub summary: str
+    pub findings: Vec<Finding> = []
+    /// The whole file as the auditor would write it.
+    pub proposed: str
+}

@@ -1,0 +1,388 @@
+/// One test for each way a review managed to lose text or publish to the wrong place.
+namespace kokumi
+
+fn code_of<T>(r: std.Result<T, Oops>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "remotes are GitHub only when their host is" {
+    assert github_slug("git@github.com:acme/app.git") == "acme/app"
+    assert github_slug("https://user:token@github.com/acme/app/") == "acme/app"
+    assert github_slug("ssh://git@ssh.github.com:443/acme/app.git") == "acme/app"
+    assert github_slug("https://mygithub.com/acme/app.git") == ""
+    assert github_slug("https://example.com/github.com/acme/app") == ""
+    assert github_slug("/srv/github.com/acme/app") == ""
+}
+
+test "changes on an old checkout are joined with what others merged, or refused when they clash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let push_other = r#"git clone -q "$PWD/../../../remote.git" ../../otra 2>/dev/null; cd ../../otra; git checkout -q main"#
+        let _ = l.sh("$push_other; printf '# App\\n\\nUsa pnpm.\\n\\nRegla de Ana.\\n' > CLAUDE.md; git commit -qam ana; git push -q origin main", l.repo)?
+        let _ = l.sh("printf '# App de Eva\\n\\nUsa pnpm.\\n' > CLAUDE.md", l.repo)?
+        let r = scan_repo(l.t, l.repo, true)
+        assert r.docs[0].drift is .Edited && r.docs[0].behind
+        assert r.docs[0].merged == "# App de Eva\n\nUsa pnpm.\n\nRegla de Ana.\n"
+        let s = State { snap: Snapshot { repos: [r] }, loaded: true, auto_fetch: false }
+        s.on(.Go { at: Target { root: l.repo.clone(), path: "CLAUDE.md" } })
+        s.on(.UseDisk)
+        assert s.changes(l.repo)[0].text.contains("Regla de Ana.") && s.changes(l.repo)[0].text.contains("Eva")
+
+        let _ = l.sh("printf '# App\\n\\nUsa bun.\\n\\nOtra.\\n' > CLAUDE.md", l.repo)?
+        let clash = scan_repo(l.t, l.repo, false)
+        assert clash.docs[0].behind && clash.docs[0].merged == ""
+        let s2 = State { snap: Snapshot { repos: [clash] }, loaded: true, auto_fetch: false }
+        s2.on(.Go { at: Target { root: l.repo.clone(), path: "CLAUDE.md" } })
+        s2.on(.UseDisk)
+        assert s2.drafts.is_empty()
+        assert l.sh("ls support/tmp | wc -l | tr -d ' '", l.t.home)? == "0"
+    }
+}
+
+test "publishing stops when origin pushes somewhere else, and never sends tags" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let r = scan_repo(l.t, l.repo, false)
+        let req = PublishRequest { root: l.repo.clone(), title: "Uno", changes: [change(r, "CLAUDE.md", "uno\n")] }
+        let _ = l.sh("git config push.followTags true; git tag -a v9 -m v9", l.repo)?
+        let _ = publish(l.t, req)?
+        assert l.sh("git tag", l.bare)? == ""
+
+        let _ = l.sh("git init -q --bare -b main fork.git; git -C ${l.repo} remote set-url --push origin ${l.dir}/fork.git", l.dir)?
+        for direct in [true, false] {
+            let again = PublishRequest { root: l.repo.clone(), title: "Dos", direct, changes: [change(r, "CLAUDE.md", "dos\n")] }
+            assert failure(try publish(l.t, again)).contains("sube a otro")
+        }
+        assert l.sh("git for-each-ref", "${l.dir}/fork.git")? == ""
+    }
+}
+
+test "a renamed default branch is followed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("git branch -m main nueva; git symbolic-ref HEAD refs/heads/nueva", l.bare)?
+        let r = scan_repo(l.t, l.repo, true)
+        assert r.problem == "" && r.branch == "nueva" && r.docs[0].text.contains("pnpm")
+        assert scan_repo(l.t, l.repo, false).branch == "nueva"
+        let _ = publish(l.t, PublishRequest { root: l.repo.clone(), title: "Uno", changes: [change(r, "CLAUDE.md", "uno\n")] })?
+        assert l.sh("tail -1 gh.log", l.t.home)?.contains("--base nueva")
+    }
+}
+
+test "a file that became a link is never published as text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let at = Target { root: l.repo.clone(), path: "CLAUDE.md" }
+        let s = State { snap: Snapshot { repos: [scan_repo(l.t, l.repo, false)] }, loaded: true, auto_fetch: false }
+        s.on(.Go { at: at.clone() })
+        s.write(at, "mío\n")
+        let _ = l.sh("git mv CLAUDE.md AGENTS.md; ln -s AGENTS.md CLAUDE.md; git add -A; git commit -qm enlace; git push -q origin HEAD:main", l.repo)?
+        let r = scan_repo(l.t, l.repo, true)
+        let forced = Change { path: "CLAUDE.md", oid: (if r.doc("CLAUDE.md") is .Some(d) { d.oid.clone() } else { "" }), mode: "120000", text: "mío\n" }
+        s.snap.repos = [r]
+        s.on(.KeepMine)
+        assert !s.locked(at).is_empty() && s.changes(l.repo).is_empty()
+        assert failure(try publish(l.t, PublishRequest { root: l.repo.clone(), title: "x", changes: [forced] })).contains("es un enlace")
+        // The link and its target are one file: nothing to compare, and nothing extra to audit.
+        s.on(.Go { at: Target { root: l.repo.clone(), path: "AGENTS.md" } })
+        assert !s.has_pair()
+        s.on(.RunAudit)
+        let (_, whole) = sent(mut s)
+        assert !whole.is_empty() && !whole.contains("<otro_archivo")
+    }
+}
+
+test "names that differ only in case, and CRLF checkouts, are not new files or edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("printf '# App\\r\\n\\r\\nUsa pnpm.\\r\\n' > CLAUDE.md; echo hola > agents.md; git add agents.md; git commit -qm a; git push -q origin HEAD:main", l.repo)?
+        let r = scan_repo(l.t, l.repo, true)
+        assert r.docs[0].path == "AGENTS.md" && r.docs[0].problem.contains("agents.md")
+        assert r.docs[1].drift is .Same
+        let req = PublishRequest { root: l.repo.clone(), title: "x", changes: [Change { path: "AGENTS.md", oid: "", text: "x\n" }] }
+        assert failure(try publish(l.t, req)).contains("chocaría")
+    }
+}
+
+test "adopting leaves nothing behind when it fails, respects links, and ignores global gitignores" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let home = t.home.clone()
+        let dir = "$home/Developer/agent-globals"
+        // A commit hook that refuses, then works.
+        let _ = l.sh("echo uno > .claude/CLAUDE.md; ln -s ../.claude/CLAUDE.md .codex/AGENTS.md; mkdir hooks; printf '#!/bin/sh\\nexit 1\\n' > hooks/pre-commit; chmod +x hooks/pre-commit; git config --global core.hooksPath $home/hooks; echo CLAUDE.md > ignore; git config --global core.excludesFile $home/ignore", home)?
+        assert code_of(try adopt(t, dir, false)).contains("No moví nada")
+        assert l.sh("ls Developer; test -L .claude/CLAUDE.md || cat .claude/CLAUDE.md", home)? == "app\nuno"
+        let _ = l.sh("rm hooks/pre-commit", home)?
+        assert adopt(t, dir, false)?.message.contains("ya era un enlace")
+        assert l.sh("git ls-files", dir)? == "README.md\nclaude/CLAUDE.md"
+        assert l.sh("cat .claude/CLAUDE.md .codex/AGENTS.md", home)? == "uno\nuno"
+
+        // A commit that fails after saving is a warning: the text is already live.
+        let _ = l.sh("printf '#!/bin/sh\\nexit 1\\n' > hooks/pre-commit; chmod +x hooks/pre-commit", home)?
+        assert save_global(t, dir, "claude/CLAUDE.md", "dos\n", "")?.contains("no pude hacer el commit")
+        assert l.sh("cat .claude/CLAUDE.md", home)? == "dos"
+        let _ = l.sh("rm hooks/pre-commit", home)?
+        assert save_global(t, dir, "claude/CLAUDE.md", "tres\n", "")?.contains("commit local")
+
+        // A missing link can be created again, and a file that never existed can be started.
+        let _ = l.sh("rm .claude/CLAUDE.md .codex/AGENTS.md", home)?
+        let g = scan_globals(t, dir)
+        assert g.docs[0].lost_link(true) && !g.docs[1].lost_link(true)
+        let _ = repair(t, dir, "claude/CLAUDE.md")?
+        let _ = save_global(t, dir, "codex/AGENTS.md", "codex\n", "")?
+        assert l.sh("cat .claude/CLAUDE.md .codex/AGENTS.md; git -C $dir status --porcelain", home)? == "tres\ncodex"
+    }
+}
+
+test "a global file that is not UTF-8 is never overwritten, and paths may start with ~" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("printf 'a\\377b' > .claude/CLAUDE.md; mkdir -p support; echo '{\"globals\":\"~/x\",\"roots\":[\"~/Developer\"],\"hidden\":[]}' > support/config.json", l.t.home)?
+        let g = scan_globals(l.t, "${l.t.home}/x")
+        assert !g.docs[0].problem.is_empty()
+        let s = State { snap: Snapshot { globals: g }, loaded: true, auto_fetch: false }
+        assert !s.locked(Target { root: "", path: "claude/CLAUDE.md" }).is_empty()
+        let c = read_config(l.t)?
+        assert c.globals == "${l.t.home}/x" && c.roots == ["${l.t.home}/Developer"]
+        let _ = l.sh("echo '{\"globals\":\"x\"}' > support/config.json", l.t.home)?
+        assert (try read_config(l.t)).is_err()
+        assert (try save_request(l.t, c, SaveRequest { path: "claude/CLAUDE.md", text: "x", global: true })).is_err()
+        let _ = l.sh("echo 'del agente' > .claude/CLAUDE.md", l.t.home)?
+        assert code_of(try save_request(l.t, c, SaveRequest { path: "claude/CLAUDE.md", text: "x", was: "viejo\n", global: true })).contains("cambió en tu disco")
+        assert l.sh("cat .claude/CLAUDE.md", l.t.home)? == "del agente"
+    }
+}
+
+test "an old scan never brings back the text from before a save" {
+    let s = loaded()
+    let old = std.json.encode(s.snap)
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.write(at("/web", "CLAUDE.md"), "dos\n")
+    s.on(.Refresh)
+    let late = s.jobs.pop()?
+    s.on(.AskPublish)
+    let protect = s.jobs.pop()?
+    s.finish(protect.work, true, "\"Open\"", "")
+    s.on(.Direct)
+    s.on(.Publish)
+    let job = s.jobs.pop()?
+    s.finish(job.work, true, std.json.encode(Published { commit: "c", branch: "main", url: "https://github.com/acme/web/commit/c" }), "")
+    assert s.text_at(at("/web", "CLAUDE.md")) == "dos\n" && s.changes("/web").is_empty() && s.scanning
+    s.finish(late.work, true, old, "")
+    assert s.text_at(at("/web", "CLAUDE.md")) == "dos\n" && s.scanning
+    let fresh = Snapshot { repos: [Repo { root: "/web", name: "web", base: "origin/main", branch: "main", slug: "acme/web", has_remote: true, docs: [Doc { path: "CLAUDE.md", oid: "nuevo", text: "dos\n" }] }] }
+    let scan = s.jobs.pop()?
+    s.finish(scan.work, true, std.json.encode(fresh), "")
+    assert s.drafts.is_empty() && !s.scanning && s.text_at(at("/web", "CLAUDE.md")) == "dos\n"
+}
+
+test "a pull request that was closed stops being announced" {
+    let s = loaded()
+    s.pulls.push(Pull { at: at("/web", "CLAUDE.md"), text: "x\n", url: "https://github.com/acme/web/pull/1" })
+    s.finish(.Watch { url: "https://github.com/acme/web/pull/1" }, true, std.json.encode(Said { message: "OPEN" }), "")
+    assert s.pulls.len() == 1
+    s.finish(.Watch { url: "https://github.com/acme/web/pull/1" }, true, std.json.encode(Said { message: "CLOSED" }), "")
+    assert s.pulls.is_empty()
+    s.pulls.push(Pull { at: at("/web", "CLAUDE.md"), text: "x\n", url: "u" })
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.on(.ForgetPull)
+    assert s.pulls.is_empty()
+}
+
+test "drafts that cannot be read are kept aside" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support; echo '{\"drafts\":[horas de trabajo' > support/drafts.json", l.t.home)?
+        let s = State {}
+        load_kept(l.t, mut s)
+        assert s.toast is .Some(_)
+        save_kept(l.t, s)?
+        assert l.sh("cat support/drafts.json.*", l.t.home)?.contains("horas de trabajo")
+    }
+}
+
+fn only_state(r: Repo) -> State {
+    let path = if r.docs.is_empty() { "CLAUDE.md" } else { r.docs[0].path.clone() }
+    State { at: Target { root: r.root.clone(), path }, snap: Snapshot { repos: [r.clone()] }, loaded: true, auto_fetch: false }
+}
+
+test "after a squash merge the disk is compared with the version it started from" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("git checkout -q -b feat; printf '# App\\n\\nUsa pnpm.\\n\\nRegla X.\\n' > CLAUDE.md; git commit -qam regla; git checkout -q main; git merge -q --squash feat; git commit -qm squash; git push -q origin main; git checkout -q feat; printf '# App\\n\\nUsa pnpm.\\n\\nNueva.\\n' > CLAUDE.md", l.repo)?
+        let same = scan_repo(l.t, l.repo, true)
+        assert same.docs[0].drift is .Edited && !same.docs[0].behind
+        let s = only_state(same)
+        s.on(.UseDisk)
+        assert s.changes(l.repo)[0].text == "# App\n\nUsa pnpm.\n\nNueva.\n"
+
+        // main moves on: the deletion still counts, and the other change stays.
+        let _ = l.sh("git stash -q; git checkout -q main; printf '# Otra\\n\\nUsa pnpm.\\n\\nRegla X.\\n' > CLAUDE.md; git commit -qam otra; git push -q origin main; git checkout -q feat; git stash pop -q", l.repo)?
+        let moved = scan_repo(l.t, l.repo, true)
+        assert moved.docs[0].behind && moved.docs[0].merged == "# Otra\n\nUsa pnpm.\n\nNueva.\n"
+    }
+}
+
+test "a disk whose changes are already merged only needs a pull" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("git clone -q ${l.bare} ../../otra; cd ../../otra; git checkout -q main; printf '# Otra\\n\\nUsa pnpm.\\nMía.\\n' > CLAUDE.md; git commit -qam todo; git push -q origin main", l.repo)?
+        let _ = l.sh("echo Mía. >> CLAUDE.md", l.repo)?
+        let r = scan_repo(l.t, l.repo, true)
+        assert r.docs[0].drift is .OtherBranch && !r.docs[0].behind
+    }
+}
+
+test "a file that main removed is not offered as new, and a new one is" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("printf 'nuevo\\r\\n' > AGENTS.md; git clone -q ${l.bare} ../../otra; cd ../../otra; git checkout -q main; git rm -q CLAUDE.md; git commit -qm borra; git push -q origin main", l.repo)?
+        let r = scan_repo(l.t, l.repo, true)
+        assert r.docs[0].path == "AGENTS.md" && r.docs[0].drift is .OnlyOnDisk && r.docs[0].local == "nuevo\n"
+        assert r.docs[1].path == "CLAUDE.md" && r.docs[1].problem.contains("Haz pull")
+        // Only the disk has AGENTS.md, and an audit still sees its text.
+        let s = only_state(r)
+        s.on(.RunAudit)
+        let (_, whole) = sent(mut s)
+        assert whole.contains("nuevo") && !whole.contains("<otro_archivo")
+    }
+}
+
+test "the same repo over https and ssh is one place, and ssh aliases keep their case" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        assert same_place(l.t, "https://gitlab.com/team/app", "git@gitlab.com:team/app.git")
+        assert same_place(l.t, "https://github.com/Acme/App.git", "git@github.com:acme/app.git")
+        assert !same_place(l.t, "https://gitlab.com/team/app", "git@gitlab.com:otro/app.git")
+        assert !same_place(l.t, "/srv/a.git", "/srv/b.git")
+        assert address("git@github.com-AcmeCorp:acme/app.git").host == "github.com-AcmeCorp"
+    }
+}
+
+test "a CRLF checkout without a remote can be saved, and keeps its line ends" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("git remote remove origin; printf '# App\\r\\n\\r\\nUsa bun.\\r\\n' > CLAUDE.md", l.repo)?
+        let r = scan_repo(l.t, l.repo, false)
+        let s = only_state(r)
+        let at = s.at.clone()
+        let was = s.text_at(at)
+        assert was == "# App\n\nUsa bun.\n"
+        let _ = save_request(l.t, read_config(l.t)?, SaveRequest { path: "${l.repo}/CLAUDE.md", text: "# App\n\nUsa npm.\n", was })?
+        assert read_file("${l.repo}/CLAUDE.md") == .Some("# App\r\n\r\nUsa npm.\r\n")
+    }
+}
+
+test "the globals survive a moved folder, a trailing slash, and a first upload that failed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let home = l.t.home.clone()
+        let _ = l.sh("echo uno > .claude/CLAUDE.md; mkdir -p support; echo '{\"globals\":\"~/Developer/g//\"}' > support/config.json", home)?
+        let c = read_config(l.t)?
+        assert c.globals == "$home/Developer/g"
+        let _ = adopt(l.t, c.globals, false)?
+        // The folder moved: the link points nowhere, and repair puts it right.
+        let _ = l.sh("mv Developer/g Developer/h", home)?
+        let dir = "$home/Developer/h"
+        let g = scan_globals(l.t, dir)
+        assert g.docs[0].lost_link(true) && g.docs[0].problem == ""
+        let _ = repair(l.t, dir, "claude/CLAUDE.md")?
+        assert l.sh("cat .claude/CLAUDE.md", home)? == "uno"
+        // A remote that never got the first push still counts what is missing.
+        let _ = l.sh("git init -q --bare -b main ../g.git; git -C $dir remote add origin ${l.dir}/g.git", home)?
+        assert scan_globals(l.t, dir).ahead == 1
+        assert push_globals(l.t, dir).contains("GitHub")
+        assert scan_globals(l.t, dir).ahead == 0
+    }
+}
+
+test "a failed fetch is remembered until one works" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mv remote.git lejos.git", l.dir)?
+        let r = scan_repo(l.t, l.repo, true)
+        assert !r.fetch_error.is_empty() && r.docs.len() == 1 && r.problem == ""
+        let s = State { auto_fetch: false }
+        s.finish(.Scan { fetch: true, turn: 0 }, true, std.json.encode(Snapshot { repos: [r] }), "")
+        s.finish(.Scan { fetch: false, turn: 0 }, true, std.json.encode(Snapshot { repos: [scan_repo(l.t, l.repo, false)] }), "")
+        assert s.old_repos() == 1 && !s.snap.fetched
+        let _ = l.sh("mv lejos.git remote.git", l.dir)?
+        s.finish(.Scan { fetch: true, turn: 0 }, true, std.json.encode(Snapshot { repos: [scan_repo(l.t, l.repo, true)], fetched: true }), "")
+        assert s.old_repos() == 0 && s.snap.fetched
+    }
+}
+
+test "a draft that was pushed never offers to undo the next change" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.write(here, "dos\n")
+    s.drafts[0].base = "dos\n"
+    // Typing and undoing before the scan arrives keeps the new text on screen.
+    s.write(here, "dosx\n")
+    s.write(here, "dos\n")
+    assert s.text_at(here) == "dos\n"
+    let next = Snapshot { repos: [Repo { root: "/web", name: "web", base: "origin/main", branch: "main", has_remote: true, docs: [file("CLAUDE.md", "dos\nde Ana\n")] }] }
+    s.finish(.Scan { fetch: false, turn: 0 }, true, std.json.encode(next), "")
+    assert s.drafts.is_empty() && !s.is_stale(here) && s.text_at(here) == "dos\nde Ana\n"
+}
+
+test "restoring a file that main removed, or a rule reverted on a branch, is respected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("git rm -q CLAUDE.md; git commit -qm borra; git push -q origin main; git revert --no-edit HEAD >/dev/null", l.repo)?
+        let back = scan_repo(l.t, l.repo, true)
+        assert back.docs[0].drift is .OnlyOnDisk && back.docs[0].problem == ""
+
+        let _ = l.sh("printf '# App\\n\\nUsa pnpm.\\n\\nRegla.\\n' > CLAUDE.md; git commit -qam regla; git push -q origin HEAD:main; git checkout -q -b otra; git revert --no-edit HEAD >/dev/null; printf '# Mía\\n\\nUsa pnpm.\\n' > CLAUDE.md", l.repo)?
+        let reverted = scan_repo(l.t, l.repo, true)
+        assert !reverted.docs[0].merged.contains("Regla") && !reverted.docs[0].behind
+    }
+}
+
+test "without a remote, an emptied file can be saved, and one stray CRLF does not spread" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("git remote remove origin; : > CLAUDE.md", l.repo)?
+        let s = only_state(scan_repo(l.t, l.repo, false))
+        assert s.text_at(s.at) == ""
+        let c = read_config(l.t)?
+        let _ = save_request(l.t, c, SaveRequest { path: "${l.repo}/CLAUDE.md", text: "a\r\nb\nc\n", was: "" })?
+        let _ = save_request(l.t, c, SaveRequest { path: "${l.repo}/CLAUDE.md", text: "a\nb\nd\n", was: "a\nb\nc\n" })?
+        assert read_file("${l.repo}/CLAUDE.md") == .Some("a\nb\nd\n")
+    }
+}

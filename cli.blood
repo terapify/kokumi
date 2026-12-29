@@ -1,0 +1,144 @@
+/// The commands behind the window. Each prints JSON and exits 0, or says what went wrong on standard
+/// error and exits 1. The window runs them as child processes, so a slow fetch never freezes it.
+namespace kokumi
+
+/// Repos read at the same time.
+priv const SCAN_WIDTH: u64 = 6
+
+fn scan_all(t: Tools, c: Config, fetch: bool) -> Snapshot needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let dirs = find_repos(c.roots)
+    let globals_real = try { std.sys.Fs.resolve(c.globals)? } catch { std.sys.IoError { .. } => c.globals.clone() }
+    dirs.retain { d => d != globals_real && !c.hidden.contains(d) }
+    let me = try { std.sys.Process.self_path()? } catch { e => fail oops("No encontré mi propio programa: ${io_message(e)}") }
+    let cmds: Vec<std.sys.Command> = []
+    for d in dirs {
+        let cmd = std.sys.command(me)
+        std.sys.arg(mut cmd, "repo")
+        std.sys.arg(mut cmd, d)
+        if fetch { std.sys.arg(mut cmd, "--fetch") }
+        cmds.push(move cmd)
+    }
+    let outs = try { std.sys.run_batch(cmds, SCAN_WIDTH)? } catch { e => fail oops("No pude revisar los repos: ${io_message(e)}") }
+    let s = Snapshot { has_gh: !t.gh.is_empty(), has_claude: !t.claude.is_empty(), blocked: blocked_roots(c.roots) }
+    for i in 0..outs.len() {
+        let r = try { std.json.decode<Repo>(outs[i].stdout)? } catch {
+            std.json.Bad { .. } => Repo { root: dirs[i].clone(), name: base_name(dirs[i]), problem: last_words(outs[i]) }
+        }
+        s.repos.push(move r)
+    }
+    s.fetched = fetch && (s.repos.find_index { r => !r.fetch_error.is_empty() }).is_none()
+    s.repos.sort_by { (a: Repo, b: Repo) -> Ordering => a.name.cmp(b.name) }
+    s.globals = scan_globals(t, c.globals)
+    s.guide = read_guide(t, c.globals)
+    s.guide_path = guide_path(t, c.globals)
+    s
+}
+
+/// The answer of a command that only has something to say, and the commit it made, if any.
+@derive(std.Json, Eq)
+pub struct Said { pub message: str, pub commit: str = "", pub url: str = "" }
+
+/// Saving a file that has no pull request: a global one, the audit guide, or a repo without a remote.
+@derive(std.Json, Eq)
+pub struct SaveRequest {
+    /// A full path, or a path inside the globals repo when `global` is set.
+    pub path: str
+    pub text: str
+    /// What the file said when the edit started. Saving stops if it says something else by now.
+    pub was: str = ""
+    pub title: str = ""
+    pub global: bool = false
+}
+
+fn read_request() -> str needs { std.sys.Stdio } fails { Oops } {
+    try { std.sys.Stdio.read_all_bytes(64 * 1024 * 1024)?.to_str()? } catch { _ => fail oops("No pude leer la petición.") }
+}
+
+fn bad_request() -> Oops { oops("No entendí la petición.") }
+
+/// Saves a file unless it changed since the edit started.
+fn save_request(t: Tools, c: Config, req: SaveRequest) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Oops } {
+    // Compare with the file the agents read, which is the one the window showed.
+    let live = if req.global { live_path(t, req.path) } else { "" }
+    let full = if !req.global { req.path.clone() } else if !live.is_empty() && resolves(live) { live } else { "${c.globals}/${req.path}" }
+    if exists(full) && read_file(full).is_none() { fail oops("$full no es texto UTF-8. No lo cambié para no dañarlo.") }
+    // Until it is saved once, the guide on screen is the one that comes with Kokumi.
+    let guide = req.global && req.path == GUIDE_PATH || full == guide_path(t, c.globals)
+    let disk = read_file(full) ?? if guide { read_guide(t, c.globals) } else { "" }
+    // The scan shows a CRLF checkout with plain line ends, so save it back the way it was.
+    let had = disk.contains("\r\n") && !req.was.contains("\r\n")
+    // Only when every line ended that way: a stray one is not a style to spread.
+    let crlf = had && !disk.replace("\r\n", "").contains("\n")
+    if (if had { disk.replace("\r\n", "\n") } else { disk }) != req.was {
+        fail oops("El archivo cambió en tu disco mientras lo editabas. Actualiza y revisa el diff antes de guardar.")
+    }
+    if req.global { return save_global(t, c.globals, req.path, req.text, req.title)? }
+    save_file(req.path, if crlf { req.text.replace("\r\n", "\n").replace("\n", "\r\n") } else { req.text.clone() })?
+    "Guardado en tu disco."
+}
+
+/// Saves, and finds the commit that keeps the change when the file lives in the globals repo.
+fn save_and_tell(t: Tools, c: Config, req: SaveRequest) -> Said needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Oops } {
+    let head = r"HEAD^{commit}"
+    let was = if req.global { quiet(t, c.globals, ["rev-parse", "-q", "--verify", head.clone()]) } else { "" }
+    let said = Said { message: save_request(t, c, req)? }
+    if !req.global || !is_dir("${c.globals}/.git") { return said }
+    let now = quiet(t, c.globals, ["rev-parse", "-q", "--verify", head.clone()])
+    if now == was { return said }
+    said.commit = now.clone()
+    let slug = github_slug(quiet(t, c.globals, ["config", "--get", "remote.origin.url"]))
+    // Only a commit that GitHub already has can be opened there.
+    if !slug.is_empty() && quiet(t, c.globals, ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"]) == "0" { said.url = "https://github.com/$slug/commit/$now" }
+    said
+}
+
+/// Runs one command and returns the JSON it prints.
+pub fn run_command(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Oops } {
+    let t = Tools.find()
+    if t.git.is_empty() { fail oops("No encontré git. Instálalo con: xcode-select --install") }
+    let c = read_config(t)?
+    let name = args[0].clone()
+    if name == "scan" { return std.json.encode(scan_all(t, c, args.contains("--fetch"))?) }
+    if name == "repo" && args.len() > 1 { return std.json.encode(scan_repo(t, args[1], args.contains("--fetch"))) }
+    if name == "protection" && args.len() > 2 { return std.json.encode(protection(t, args[1], args[2])) }
+    if name == "publish" {
+        let text = read_request()?
+        let req = try { std.json.decode<PublishRequest>(text)? } catch { std.json.Bad { .. } => fail bad_request() }
+        return std.json.encode(publish(t, req)?)
+    }
+    if name == "audit" {
+        let text = read_request()?
+        let req = try { std.json.decode<AuditRequest>(text)? } catch { std.json.Bad { .. } => fail bad_request() }
+        return std.json.encode(audit(t, read_guide(t, c.globals), req, c)?)
+    }
+    if name == "save" {
+        let text = read_request()?
+        let req = try { std.json.decode<SaveRequest>(text)? } catch { std.json.Bad { .. } => fail bad_request() }
+        return std.json.encode(save_and_tell(t, c, req)?)
+    }
+    if name == "adopt" { return std.json.encode(adopt(t, c.globals, args.contains("--github"))?) }
+    if name == "remote" { return std.json.encode(create_remote(t, c.globals)?) }
+    if name == "commit-globals" { return std.json.encode(Said { message: commit_globals(t, c.globals)? }) }
+    if name == "push-globals" { return std.json.encode(Said { message: push_globals(t, c.globals) }) }
+    if name == "pull-state" && args.len() > 1 {
+        if t.gh.is_empty() || !args[1].starts_with("https://github.com/") { fail oops("No puedo consultar ese PR.") }
+        let out = t.run([t.gh.clone(), "pr", "view", args[1].clone(), "--json", "state", "--jq", ".state"], Call { seconds: 30 })?
+        if !ok(out) { fail oops(last_words(out)) }
+        return std.json.encode(Said { message: out.stdout.trim().clone() })
+    }
+    if name == "repair" && args.len() > 1 { return std.json.encode(Said { message: repair(t, c.globals, args[1])? }) }
+    fail oops("Uso: kokumi [scan [--fetch] | repo RUTA | publish | audit | save | adopt [--github] | repair ARCHIVO]")
+}
+
+/// Runs a command for `main` and returns the exit status.
+pub fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let out = run_command(args)?
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        0
+    } catch {
+        Oops { message } => { std.sys.Stdio.eprintln(message); 1 }
+        std.sys.IoError { .. } => 1
+    }
+}

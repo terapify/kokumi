@@ -1,0 +1,250 @@
+/// The core against real git in temporary folders. `gh` and `claude` are stubs that log their calls.
+namespace kokumi
+
+struct Lab { dir: str, t: Tools, repo: str, bare: str }
+
+/// Runs a script with the lab's home, so the person's git settings and accounts never take part.
+fn Lab.sh(l: Lab, script: str, dir: str) -> str needs { std.sys.Process } fails { Oops } { sh_at(l.t.home, script, dir)? }
+
+fn sh_at(home: str, script: str, dir: str) -> str needs { std.sys.Process } fails { Oops } {
+    let cmd = std.sys.command("/usr/bin/env")
+    for a in ["HOME=$home", "GIT_CONFIG_NOSYSTEM=1", "/bin/sh", "-ec", script.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail oops(io_message(e)) }
+    if !ok(out) { fail oops(dbg("$script: ${last_words(out)}")) }
+    chomp(out.stdout)
+}
+
+/// A repo with CLAUDE.md on `main`, pushed to a local bare remote. `insteadOf` lets the remote carry
+/// a GitHub address.
+fn lab(dir: str) -> Lab needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let real = try { std.sys.Fs.resolve(dir)? } catch { e => fail oops(io_message(e)) }
+    let _ = sh_at("$real/home", r#"
+mkdir -p home/.claude home/.codex home/Developer bin
+git init -q --bare -b main remote.git
+git config --global user.name Tester
+git config --global user.email tester@example.com
+git config --global init.defaultBranch main
+git config --global url."$PWD/remote.git".insteadOf https://github.com/acme/app.git
+git clone -q https://github.com/acme/app.git home/Developer/app 2>/dev/null
+cd home/Developer/app
+printf '# App\n\nUsa pnpm.\n' > CLAUDE.md
+git add -A && git commit -q -m uno && git push -q origin HEAD:main
+git remote set-head origin main
+cd ../../..
+cat > bin/gh <<'GH'
+#!/bin/sh
+echo "$@" >> "$HOME/gh.log"
+case "$*" in
+  "api repos/acme/app/branches/main --jq .protected") cat "$HOME/protected" 2>/dev/null || echo false ;;
+  "api repos/acme/app/rules/branches/main --jq length") cat "$HOME/rules" 2>/dev/null || echo 0 ;;
+  "pr create"*) [ -e "$HOME/gh-fails" ] && { echo "no permission" >&2; exit 1; }; echo https://github.com/acme/app/pull/7 ;;
+  "repo create"*) echo ok ;;
+  *) exit 2 ;;
+esac
+GH
+chmod +x bin/gh
+"#, real)?
+    let git = sh_at("$real/home", "command -v git", real)?
+    let home = "$real/home"
+    let t = Tools { support: "$home/support", path: "$real/bin:/usr/bin:/bin", git: move git, gh: "$real/bin/gh", home: move home }
+    Lab { t, repo: "$real/home/Developer/app", bare: "$real/remote.git", dir: move real }
+}
+
+fn change(r: Repo, path: str, text: str) -> Change {
+    let oid = if r.doc(path) is .Some(d) { d.oid.clone() } else { "" }
+    Change { path: path.clone(), oid, text: text.clone() }
+}
+
+fn failure(r: std.Result<Published, Oops>) -> str {
+    match r { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "imports skip code, e-mails, packages and path aliases" {
+    let text = "Lee @AGENTS.md y (@docs/a.md).\nCorreo a@b.md, alias @/lib, paquete @acme/ui, `@code.md`\n```\n@no.md\n```\n- @./x/y y @../z.md."
+    assert imports(text) == ["AGENTS.md", "docs/a.md", "./x/y", "../z.md"]
+}
+
+test "GitHub addresses lose their credentials" {
+    assert github_slug("git@github.com:acme/app.git") == "acme/app"
+    assert github_slug("https://user:secret@github.com/acme/app") == "acme/app"
+    assert github_slug("https://gitlab.com/acme/app.git") == ""
+    assert branch_slug("Añade la guía de Pruebas (v2)!") == "anade-la-guia-de-pruebas-v2"
+}
+
+test "Claude reads AGENTS.md only without a CLAUDE.md, or through an import or a link" {
+    let agents = Doc { path: "AGENTS.md", oid: "1", text: "hola" }
+    let claude = Doc { path: "CLAUDE.md", oid: "2", text: "otra cosa" }
+    let nested = Doc { path: "web/AGENTS.md", oid: "3", text: "web" }
+    let alone = Repo { root: "/r", name: "r", has_remote: true, docs: [agents.clone()] }
+    assert claude_reads(alone, agents) is .Yes
+    let both = Repo { root: "/r", name: "r", has_remote: true, docs: [agents.clone(), claude.clone(), nested.clone()] }
+    assert claude_reads(both, agents) is .No
+    assert claude_reads(both, nested) is .No
+    assert check_repo(both).len() == 1
+    both.docs[1].text = "Lee @AGENTS.md"
+    assert claude_reads(both, agents) is .Yes
+    assert check_repo(both).is_empty()
+    both.docs[1].text = ""
+    both.docs[1].link = "AGENTS.md"
+    assert claude_reads(both, agents) is .Yes
+    assert check_repo(both).is_empty()
+}
+
+test "a scan reads the default branch and explains what is different on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        assert find_repos(["${l.t.home}/Developer"]) == [l.repo.clone()]
+        let _ = l.sh("git worktree add -q ../wt -b otra", l.repo)?
+        assert find_repos(["${l.t.home}/Developer"]) == [l.repo.clone()]
+        let r = scan_repo(t, l.repo, false)
+        assert r.problem == ""
+        assert r.base == "origin/main" && r.slug == "acme/app"
+        assert r.docs.len() == 1 && r.docs[0].text == "# App\n\nUsa pnpm.\n" && r.docs[0].drift is .Same
+
+        let _ = l.sh("echo más >> CLAUDE.md; echo hola > AGENTS.md; mkdir -p web; ln -s ../CLAUDE.md web/CLAUDE.md", l.repo)?
+        let edited = scan_repo(t, l.repo, false)
+        assert edited.docs[0].path == "AGENTS.md" && edited.docs[0].drift is .OnlyOnDisk
+        assert edited.docs[1].drift is .Edited && edited.docs[1].local.ends_with("más\n")
+
+        let _ = l.sh("git checkout -q -b rama && git add -A && git commit -q -m dos", l.repo)?
+        let branched = scan_repo(t, l.repo, false)
+        assert branched.docs[1].drift is .OtherBranch && branched.current == "rama"
+
+        let _ = l.sh("git push -q origin rama:main", l.repo)?
+        let linked = scan_repo(t, l.repo, true)
+        assert linked.docs[2].path == "web/CLAUDE.md" && linked.docs[2].link == "../CLAUDE.md"
+        assert linked.text_of(linked.docs[2]) == linked.docs[1].text
+    }
+}
+
+test "publishing opens a pull request and leaves the checkout alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let _ = l.sh("echo pendiente > nota.txt; git add nota.txt; echo local >> CLAUDE.md", l.repo)?
+        let before = l.sh("git status --porcelain; git branch -a | grep -v kokumi; git rev-parse HEAD", l.repo)?
+        let r = scan_repo(t, l.repo, false)
+        let text = "# App\n\nUsa pnpm. Emoji 🩸 y ñ.\n"
+        let done = publish(t, PublishRequest { root: l.repo.clone(), title: "Aclara la guía", body: "Porque sí.", changes: [change(r, "CLAUDE.md", text), change(r, "AGENTS.md", "@CLAUDE.md\n")] })?
+        assert done.url == "https://github.com/acme/app/pull/7" && !done.finish_in_browser
+        assert done.branch.starts_with("kokumi/aclara-la-guia-")
+        assert l.sh("git status --porcelain; git branch -a | grep -v kokumi; git rev-parse HEAD", l.repo)? == before
+        assert l.sh("git show ${done.branch}:CLAUDE.md", l.bare)? == chomp(text)
+        assert l.sh("git log --format=%s main..${done.branch}; git diff --name-only main ${done.branch}", l.bare)? == "Aclara la guía\nAGENTS.md\nCLAUDE.md"
+        assert l.sh("ls ${l.dir}/home/support/tmp | wc -l | tr -d ' '", "/")? == "0"
+
+        // gh refusing after the push still leaves a page to finish from.
+        let _ = l.sh("touch gh-fails", l.t.home)?
+        let half = publish(t, PublishRequest { root: l.repo.clone(), title: "Otra", changes: [change(r, "CLAUDE.md", "x\n")] })?
+        assert half.finish_in_browser && half.url.contains("/compare/main...kokumi/otra-") && half.note == "no permission"
+    }
+}
+
+test "publishing refuses when main moved, when nothing changed, and when main is protected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let r = scan_repo(t, l.repo, false)
+        let same = PublishRequest { root: l.repo.clone(), title: "t", changes: [change(r, "CLAUDE.md", r.docs[0].text)] }
+        assert failure(try publish(t, same)).contains("igual")
+
+        let direct = PublishRequest { root: l.repo.clone(), title: "Directo", direct: true, changes: [change(r, "CLAUDE.md", "nuevo\n")] }
+        for (file, says) in [("protected", "true"), ("rules", "2"), ("protected", "raro")] {
+            let _ = l.sh("rm -f protected rules; echo $says > $file", l.t.home)?
+            assert failure(try publish(t, direct)).contains("necesita un PR")
+        }
+        let no_gh = t.clone()
+        no_gh.gh = ""
+        assert failure(try publish(no_gh, direct)).contains("necesita un PR")
+        assert l.sh("git show main:CLAUDE.md", l.bare)?.contains("pnpm")
+
+        let _ = l.sh("rm -f protected rules", l.t.home)?
+        let done = publish(t, direct)?
+        assert done.branch == "main" && l.sh("git show main:CLAUDE.md", l.bare)? == "nuevo"
+        assert failure(try publish(t, direct)).contains("mientras lo editabas")
+    }
+}
+
+test "adopting the globals links them, keeps backups, and repairs a broken link" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let home = l.t.home.clone()
+        let dir = "$home/Developer/agent-globals"
+        let _ = l.sh("printf 'global claude\n' > .claude/CLAUDE.md; printf 'global codex\n' > .codex/AGENTS.md; echo secreto > .claude/.credentials.json", home)?
+        assert scan_globals(t, dir).docs[0].state is .File
+        let _ = adopt(t, dir, true)?
+        assert l.sh("readlink .claude/CLAUDE.md; cat .codex/AGENTS.md; grep 'repo create' gh.log", home)?
+            == "$dir/claude/CLAUDE.md\nglobal codex\nrepo create agent-globals --private --source $dir --remote origin --push"
+        assert l.sh("git ls-files", dir)? == "README.md\nclaude/CLAUDE.md\ncodex/AGENTS.md"
+        assert l.sh("cat support/backups/*/claude-CLAUDE.md", home)? == "global claude"
+        assert scan_globals(t, dir).docs[0].state is .Linked
+        assert (try adopt(t, dir, false)).is_err()
+
+        let _ = save_global(t, dir, "claude/CLAUDE.md", "global dos\n", "")?
+        assert l.sh("cat .claude/CLAUDE.md", home)? == "global dos"
+        assert l.sh("git log --format=%s -1; git status --porcelain", dir)? == "Actualiza claude/CLAUDE.md"
+        assert l.sh("test -L .claude/CLAUDE.md && echo enlace", home)? == "enlace"
+
+        let _ = l.sh("rm .claude/CLAUDE.md; echo 'desde un editor' > .claude/CLAUDE.md", home)?
+        let broken = scan_globals(t, dir)
+        assert broken.docs[0].state is .File && broken.docs[0].kept == "global dos\n"
+        assert check_globals(broken).len() == 1
+        assert (try save_global(t, dir, "claude/CLAUDE.md", "x", "")).is_err()
+        let _ = repair(t, dir, "claude/CLAUDE.md")?
+        assert scan_globals(t, dir).docs[0].state is .Linked
+        assert l.sh("cat .claude/CLAUDE.md", home)? == "desde un editor"
+        assert l.sh("git status --porcelain", dir)? == ""
+
+        // An agent writes through the link: Kokumi notices, and can commit it.
+        let _ = l.sh("echo 'nota de un agente' >> .codex/AGENTS.md", home)?
+        assert check_globals(scan_globals(t, dir)).len() == 1
+        let _ = commit_globals(t, dir)?
+        assert check_globals(scan_globals(t, dir)).is_empty()
+        assert l.sh("git status --porcelain", dir)? == ""
+    }
+}
+
+test "an audit sends the prompt on standard input without an API key and reads the proposal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let _ = l.sh(r#"
+cat > bin/claude <<'C'
+#!/bin/sh
+cat > "$HOME/prompt.txt"
+echo "$@" > "$HOME/args.txt"
+echo "key=[$ANTHROPIC_API_KEY]" > "$HOME/key.txt"
+[ -e "$HOME/limit" ] && { echo '{"is_error":true,"result":"Usage limit reached"}'; exit 1; }
+cat <<'J'
+{"type":"result","is_error":false,"result":"","structured_output":{"summary":"Bien","findings":[{"severity":"low","title":"T","detail":"D"}],"proposed":"nuevo\n"}}
+J
+C
+chmod +x bin/claude"#, l.dir)?
+        t.claude = "${l.dir}/bin/claude"
+        t.env.push("ANTHROPIC_API_KEY=clave")
+        let req = AuditRequest { path: "CLAUDE.md", text: "viejo", root: l.repo.clone(), siblings: [Change { path: "AGENTS.md", oid: "", text: "otro" }] }
+        let a = audit(t, DEFAULT_GUIDE, req, Config {})?
+        assert a.proposed == "nuevo\n" && a.findings.len() == 1 && a.findings[0].quote == ""
+        let sent = l.sh("cat prompt.txt", l.t.home)?
+        assert sent.contains("viejo") && sent.contains("otro") && sent.contains("Cómo auditar")
+        assert l.sh("cat key.txt", l.t.home)? == "key=[]"
+        let args = l.sh("cat args.txt", l.t.home)?
+        assert args.contains("--restricted") && args.contains("--tools Read,Glob,Grep") && !args.contains("viejo")
+        let _ = l.sh("touch limit", l.t.home)?
+        let said = match try audit(t, "g", req, Config {}) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert said == "Claude Code: Usage limit reached"
+    }
+}

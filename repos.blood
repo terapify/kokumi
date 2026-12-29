@@ -1,0 +1,364 @@
+/// Finds the repos on disk and reads their instruction files from the default branch.
+namespace kokumi
+
+priv const MAX_FILE: u64 = 4 * 1024 * 1024
+
+fn is_agent_file(path: str) -> bool {
+    let name = base_name(path)
+    name == "CLAUDE.md" || name == "AGENTS.md"
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// The text of a file, or `.None` when it is missing. A file that is not UTF-8 reads as `.None` too:
+/// it cannot be edited without damage.
+fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+/// Folders to look into below a root, and below a repo that may hold others.
+priv const DEPTH: u64 = 3
+
+/// The roots that exist but cannot be listed, usually because macOS is protecting them.
+pub fn blocked_roots(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    [root.clone() for root in roots if exists(root) && (try std.sys.Fs.list(root)).is_err()]
+}
+
+/// Main checkouts below `roots`. A linked worktree has a `.git` file instead of a folder, so the
+/// hundreds of worktrees that agents leave behind never show up.
+pub fn find_repos(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for root in roots {
+        if is_dir("$root/.git") { take_repo(root, mut found, mut seen) }
+        look_in(root, DEPTH, mut found, mut seen)
+    }
+    found
+}
+
+/// Adds a repo unless it is already there under another path. Returns whether it was new.
+fn take_repo(dir: str, mut found: Vec<str>, mut seen: Set<str>) -> bool needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
+    if !seen.insert(real.clone()) { return false }
+    found.push(move real)
+    true
+}
+
+fn look_in(dir: str, depth: u64, mut found: Vec<str>, mut seen: Set<str>) needs { std.sys.Fs } {
+    if depth == 0 { return }
+    for sub in folders(dir) {
+        let left = depth - 1
+        if is_dir("$sub/.git") {
+            if !take_repo(sub, mut found, mut seen) { continue }
+            left = std.num.min(left, 1)
+        }
+        look_in(sub, left, mut found, mut seen)
+    }
+}
+
+fn folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let full = "$dir/${e.name}"
+        if is_dir(full) { out.push(move full) }
+    }
+    out.sort()
+    out
+}
+
+/// Where a remote address points.
+struct Address { host: str, path: str, ssh: bool }
+
+/// Splits `https://host/path`, `ssh://user@host:port/path` and `user@host:path`. A local path has no host.
+fn address(url: str) -> Address {
+    let u = url.trim().clone()
+    let ssh = true
+    let sep = "/"
+    if (try u.find("://")) is .Ok(i) {
+        ssh = !u.starts_with("http")
+        u = u[i + 3..u.len()].clone()
+    } else {
+        if u.starts_with("/") || u.starts_with(".") || !u.contains(":") { return Address { host: "", path: u, ssh: false } }
+        sep = ":"
+    }
+    let cut = u.find(sep) ?? u.len()
+    let host = u[0..cut].clone()
+    let path = if cut < u.len() { u[cut + 1..u.len()].clone() } else { "" }
+    if (try std.text.rfind(host, "@")) is .Ok(i) { host = host[i + 1..host.len()].clone() }
+    if (try host.find(":")) is .Ok(i) { host = host[0..i].clone() }
+    Address { host, path, ssh }
+}
+
+/// `owner/repo` when the address is on github.com, dropping any credentials it carries, or "".
+pub fn github_slug(url: str) -> str { slug_at(address(url)) }
+
+fn slug_at(a: Address) -> str {
+    let host = std.text.lower(a.host)
+    if host != "github.com" && host != "www.github.com" && host != "ssh.github.com" { return "" }
+    let slug = a.path.clone()
+    while slug.starts_with("/") { slug = slug[1..slug.len()].clone() }
+    if slug.ends_with("/") { slug = slug[0..slug.len() - 1].clone() }
+    if slug.ends_with(".git") { slug = slug[0..slug.len() - 4].clone() }
+    let parts = slug.split("/")
+    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() { slug } else { "" }
+}
+
+/// The address with a host alias from the person's ssh configuration replaced by the real host.
+fn real_address(t: Tools, url: str) -> Address needs { std.sys.Process } {
+    let a = address(url)
+    if !slug_at(a).is_empty() || !a.ssh || a.host.is_empty() || a.host.starts_with("-") { return a }
+    // The alias goes as written: ssh tells upper from lower case in it.
+    let out = try { t.run(["/usr/bin/ssh", "-G", a.host.clone()], Call { seconds: 5 })? } catch { Oops { .. } => return a }
+    for line in out.stdout.lines() {
+        if line.starts_with("hostname ") { a.host = line[9..line.len()].clone() }
+    }
+    a
+}
+
+fn slug_of(t: Tools, url: str) -> str needs { std.sys.Process } { slug_at(real_address(t, url)) }
+
+/// Two spellings of the same repo, such as https to read and ssh to push.
+fn same_place(t: Tools, a: str, b: str) -> bool needs { std.sys.Process } {
+    if a == b { return true }
+    let x = real_address(t, a)
+    let y = real_address(t, b)
+    if x.host.is_empty() || y.host.is_empty() { return false }
+    let gx = slug_at(x)
+    if !gx.is_empty() { return std.text.lower(gx) == std.text.lower(slug_at(y)) }
+    std.text.lower(x.host) == std.text.lower(y.host) && bare_path(x.path) == bare_path(y.path)
+}
+
+fn bare_path(path: str) -> str {
+    let p = path.clone()
+    while p.starts_with("/") { p = p[1..p.len()].clone() }
+    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    if p.ends_with(".git") { p[0..p.len() - 4].clone() } else { p }
+}
+
+/// The GitHub repo `origin` points to, or "". The address is tried as written, and then as git
+/// rewrites it with the `insteadOf` rules.
+fn origin_slug(t: Tools, root: str) -> str needs { std.sys.Process } {
+    let written = slug_of(t, quiet(t, root, ["config", "--get", "remote.origin.url"]))
+    if !written.is_empty() { return written }
+    slug_of(t, quiet(t, root, ["remote", "get-url", "origin"]))
+}
+
+fn quiet(t: Tools, root: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    try { t.git_in(root, args)? } catch { Oops { .. } => "" }
+}
+
+/// Reads one repo. It writes nothing except, when `fetch` is set, git's own notes about `origin`.
+pub fn scan_repo(t: Tools, root: str, fetch: bool) -> Repo needs { std.sys.Process, std.sys.Fs } {
+    let r = Repo { root: root.clone(), name: base_name(root) }
+    try { fill_repo(t, mut r, fetch)? } catch { Oops { message } => r.problem = message }
+    r
+}
+
+fn fill_repo(t: Tools, mut r: Repo, fetch: bool) needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let root = r.root.clone()
+    let url = quiet(t, root, ["config", "--get", "remote.origin.url"])
+    r.has_remote = !url.is_empty()
+    if r.has_remote { r.slug = origin_slug(t, root) }
+    r.current = quiet(t, root, ["symbolic-ref", "--short", "-q", "HEAD"])
+    if r.current.is_empty() { r.current = "HEAD suelto" }
+    if r.has_remote {
+        r.branch = default_branch(t, root)
+        if fetch { try { r.branch = fetch_default(t, root)? } catch { Oops { message } => r.fetch_error = message } }
+        if r.branch.is_empty() { fail oops("No encontré la rama principal en origin. Prueba con Actualizar.\n${r.fetch_error}".trim().clone()) }
+        r.base = "origin/${r.branch}"
+    } else {
+        r.branch = r.current.clone()
+        r.base = "HEAD"
+    }
+    read_docs(t, mut r)?
+}
+
+/// Brings the default branch from `origin` and returns its name. Asks the remote which one it is,
+/// because the local copy of that answer is as old as the clone.
+fn fetch_default(t: Tools, root: str) -> str needs { std.sys.Process } fails { Oops } {
+    let branch = ""
+    let said = t.git_with(root, ["ls-remote", "--symref", "origin", "HEAD"], Call { seconds: 45 })?
+    for line in said.lines() {
+        if !line.starts_with("ref: refs/heads/") { continue }
+        let end = line.find("\t") ?? line.len()
+        branch = line[16..end].clone()
+    }
+    let known = default_branch(t, root)
+    if branch.is_empty() { branch = known.clone() }
+    if branch.is_empty() { fail oops("El remoto no dice cuál es su rama principal.") }
+    let _ = t.git_with(root, ["fetch", "--quiet", "--no-tags", "--recurse-submodules=no", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch"], Call { seconds: 60 })?
+    if branch != known { let _ = quiet(t, root, ["remote", "set-head", "origin", branch.clone()]) }
+    branch
+}
+
+fn default_branch(t: Tools, root: str) -> str needs { std.sys.Process } {
+    let head = quiet(t, root, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])
+    // The note about the default branch can outlive the branch itself.
+    let alive = !quiet(t, root, ["rev-parse", "--verify", "-q", "refs/remotes/origin/HEAD"]).is_empty()
+    if alive && head.starts_with("origin/") { return head[7..head.len()].clone() }
+    for name in ["main", "master", "prod"] {
+        if !quiet(t, root, ["rev-parse", "--verify", "-q", "refs/remotes/origin/$name"]).is_empty() { return name.clone() }
+    }
+    ""
+}
+
+/// One line of `git ls-tree`: mode, object and path.
+struct TreeEntry { mode: str, oid: str, path: str }
+
+fn tree(t: Tools, root: str, rev: str) -> Vec<TreeEntry> needs { std.sys.Process } fails { Oops } {
+    let out: Vec<TreeEntry> = []
+    for line in t.git_in(root, ["ls-tree", "-r", "-z", rev.clone()])?.split("\0") {
+        let tab = try { line.find("\t")? } catch { NotFound => continue }
+        let head = line[0..tab].clone().split(" ")
+        if head.len() != 3 { continue }
+        out.push(TreeEntry { mode: head[0].clone(), oid: head[2].clone(), path: line[tab + 1..line.len()].clone() })
+    }
+    out
+}
+
+/// The exact text of a blob. Fails instead of guessing when it is not UTF-8.
+fn blob(t: Tools, root: str, oid: str) -> str needs { std.sys.Process } fails { Oops } {
+    let out = t.run([t.git.clone(), "-C", root.clone(), "cat-file", "blob", oid.clone()], Call {})?
+    if !ok(out) { fail oops("git cat-file: ${last_words(out)}") }
+    if out.stdout.contains("\u{FFFD}") { fail oops("El archivo no es texto UTF-8.") }
+    out.stdout.clone()
+}
+
+fn read_docs(t: Tools, mut r: Repo) needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let root = r.root.clone()
+    let entries: Vec<TreeEntry> = []
+    if !quiet(t, root, ["rev-parse", "--verify", "-q", "${r.base}^{commit}"]).is_empty() { entries = tree(t, root, r.base)? }
+    let paths: Set<str> = Set.new()
+    for e in entries { let _ = paths.insert(e.path.clone()) }
+    for e in entries {
+        if !is_agent_file(e.path) || e.mode == "160000" { continue }
+        let d = Doc { path: e.path.clone(), oid: e.oid.clone(), mode: e.mode.clone() }
+        let text = try { blob(t, root, e.oid)? } catch { Oops { message } => { d.problem = message; "" } }
+        if e.mode == "120000" { d.link = move text } else { d.text = move text }
+        d.broken = broken_imports(d, paths)
+        read_local(t, r, mut d)
+        r.docs.push(move d)
+    }
+    for name in ["CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md"] {
+        if paths.contains(name) { continue }
+        // The disk ignores case and git does not: `claude.md` on the branch is this same file here.
+        if same_but_case(entries, name) is .Some(tracked) {
+            r.docs.push(Doc { path: name.clone(), problem: "En git se llama $tracked. Cámbiale el nombre a $name para que los agentes lo encuentren en cualquier sistema." })
+            continue
+        }
+        if read_file("$root/$name") is .Some(raw) {
+            if was_removed(t, r, name) {
+                r.docs.push(Doc { path: name.clone(), problem: "${r.branch} ya no tiene este archivo; tu carpeta es de una versión anterior. Haz pull antes de seguir." })
+                continue
+            }
+            let text = raw.replace("\r\n", "\n")
+            let ignored = try { ok(t.run([t.git.clone(), "-C", root.clone(), "check-ignore", "-q", name.clone()], Call {})?) } catch { Oops { .. } => false }
+            r.docs.push(Doc { path: name.clone(), local: move text, drift: .OnlyOnDisk, ignored })
+        }
+    }
+    r.docs.sort_by { (a: Doc, b: Doc) -> Ordering => doc_order(a).cmp(doc_order(b)) }
+}
+
+/// The tracked path that differs from `path` only in upper and lower case.
+fn same_but_case(entries: Vec<TreeEntry>, path: str) -> Option<str> {
+    let low = std.text.lower(path)
+    for e in entries { if e.path != path && std.text.lower(e.path) == low { return .Some(e.path.clone()) } }
+    .None
+}
+
+/// Files at the top first, then the rest by path.
+fn doc_order(d: Doc) -> str {
+    if d.path.contains("/") { "1${d.path}" } else { "0${d.path}" }
+}
+
+fn broken_imports(d: Doc, paths: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in imports(d.text) {
+        // Paths outside the repo depend on each person's machine.
+        if i.starts_with("~") || i.starts_with("/") { continue }
+        let target = import_target(d.path, i)
+        if target.starts_with("..") || paths.contains(target) { continue }
+        out.push(i.clone())
+    }
+    out
+}
+
+/// Compares the file on disk with the default branch, and with the last commit to tell why it differs.
+fn read_local(t: Tools, r: Repo, mut d: Doc) needs { std.sys.Process, std.sys.Fs } {
+    if !d.problem.is_empty() { return }
+    let full = "${r.root}/${d.path}"
+    if !d.link.is_empty() {
+        let here = try { std.sys.Fs.read_link(full)? } catch { std.sys.IoError { .. } => "" }
+        d.drift = if here == d.link { .Same } else { .OtherBranch }
+        return
+    }
+    let disk = read_file(full)
+    if move disk is .Some(text) {
+        // A checkout may use CRLF for a file that git keeps with LF.
+        if text.contains("\r\n") && !d.text.contains("\r\n") { text = text.replace("\r\n", "\n") }
+        if text == d.text { return }
+        let head = quiet(t, r.root, ["rev-parse", "-q", "--verify", "HEAD:${d.path}"])
+        let committed = if head.is_empty() { "" } else { try { blob(t, r.root, head)? } catch { Oops { .. } => "" } }
+        d.drift = if !head.is_empty() && committed == text { .OtherBranch } else { .Edited }
+        d.local = move text
+        if d.drift is .Edited { catch_up(t, r, mut d) }
+    } else {
+        d.drift = .NotOnDisk
+    }
+}
+
+fn blob_at(t: Tools, root: str, rev: str, path: str) -> str needs { std.sys.Process } {
+    if rev.is_empty() { "" } else { quiet(t, root, ["rev-parse", "-q", "--verify", "$rev:$path"]) }
+}
+
+/// The version of `path` that both the checkout and the branch have gone through, or "". The one in
+/// HEAD counts when the branch had it after they parted, which a squash merge hides from `merge-base`.
+fn shared_blob(t: Tools, r: Repo, path: str) -> str needs { std.sys.Process } {
+    let fork = quiet(t, r.root, ["merge-base", "HEAD", r.base.clone()])
+    let since = if fork.is_empty() { r.base.clone() } else { "$fork..${r.base}" }
+    let head = blob_at(t, r.root, "HEAD", path)
+    if !head.is_empty() && !quiet(t, r.root, ["log", "-1", "--format=%H", "--find-object=$head", since, "--", path.clone()]).is_empty() { return head }
+    blob_at(t, r.root, fork, path)
+}
+
+/// The branch had this file and took it out after the version in the checkout.
+fn was_removed(t: Tools, r: Repo, path: str) -> bool needs { std.sys.Process } {
+    r.has_remote && !blob_at(t, r.root, "HEAD", path).is_empty() && !shared_blob(t, r, path).is_empty()
+}
+
+/// Sets `behind` and `merged` when the branch moved on after the version the disk started from.
+/// Publishing the disk as it is would undo what others already merged.
+fn catch_up(t: Tools, r: Repo, mut d: Doc) needs { std.sys.Process, std.sys.Fs } {
+    if blob_at(t, r.root, "HEAD", d.path) == d.oid { return }
+    let old = shared_blob(t, r, d.path)
+    if old == d.oid { return }
+    d.behind = true
+    if old.is_empty() { return }
+    d.merged = try { merge(t, d.local, blob(t, r.root, old)?, d.text)? } catch { Oops { .. } => "" }
+    // Everything on the disk is already on the branch: only a pull is missing.
+    if d.merged == d.text {
+        d.behind = false
+        d.merged = ""
+        d.drift = .OtherBranch
+    }
+}
+
+/// Joins two edits of `old`, or returns "" when they touch the same lines.
+fn merge(t: Tools, mine: str, old: str, theirs: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let a = scratch(t, "mine", mine)?
+    defer discard(a)
+    let b = scratch(t, "old", old)?
+    defer discard(b)
+    let c = scratch(t, "theirs", theirs)?
+    defer discard(c)
+    let out = t.run([t.git.clone(), "merge-file", "-p", "-q", a.clone(), b.clone(), c.clone()], Call {})?
+    if ok(out) { out.stdout.clone() } else { "" }
+}

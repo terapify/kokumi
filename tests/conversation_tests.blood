@@ -1,0 +1,97 @@
+/// The conversations of a file: which ones there are, and where Claude is working or answered.
+namespace kokumi
+
+test "the sidebar says where Claude works and where it answered, until someone looks" {
+    let s = with_claude()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    s.refresh_rows()
+    assert s.live("/web", "") is .Working && s.live("/web", "CLAUDE.md") is .Working && s.live("/web", "AGENTS.md") is .None && s.live("", "claude/CLAUDE.md") is .None
+    s.on(.Go { at: at("", "claude/CLAUDE.md") })
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "" }))
+    s.refresh_rows()
+    assert s.live("/web", "") is .Answered && s.live("/web", "CLAUDE.md") is .Answered
+    assert if s.toast is .Some(t) { t.text.contains("web / CLAUDE.md") } else { false }
+    // The file is on screen, but not its conversation.
+    s.on(.Go { at: here.clone() })
+    s.on(.Show { tab: .Edit })
+    s.refresh_rows()
+    assert s.live("/web", "") is .Answered
+    s.on(.Show { tab: .Audit })
+    s.refresh_rows()
+    assert s.live("/web", "") is .None
+    // One that ends in front of the person has nothing to say.
+    s.on(.Ask { text: "sigue" })
+    s.on(.Send)
+    say(mut s, here, answer_line(Audit { summary: "y", proposed: "" }))
+    s.refresh_rows()
+    assert s.live("/web", "") is .None
+}
+
+test "the list of conversations opens over the box and closes with anything else" {
+    let s = with_claude()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.Show { tab: .Audit })
+    s.on(.Toggle { menu: .Talks })
+    assert s.menu is .Talks && s.ask_rect(1180.0, 760.0).is_none()
+    s.on(.Tick)
+    assert s.menu is .Talks
+    s.on(.Toggle { menu: .Models })
+    assert s.menu is .Models
+    s.on(.NewTalk)
+    assert s.menu is .None && s.ask_rect(1180.0, 760.0).is_some()
+}
+
+test "a file lists its own conversations, without the archived ones" {
+    let s = with_claude()
+    let here = at("/web", "CLAUDE.md")
+    s.past = [Session { id: 4, at: here.clone(), talk: true, ask: "Acorta", when: "28 dic 2026, 19:30" }, Session { id: 3, at: here.clone(), archived: true }, Session { id: 2, at: at("/web", "AGENTS.md") }, Session { id: 1, at: here.clone() }]
+    assert [p.id for p in s.talks_of(here)] == [4, 1]
+    assert title_of_talk(s.past[0]) == "Acorta" && title_of_talk(s.past[3]) == "Auditoría" && short_when(s.past[0].when) == "28 dic, 19:30"
+    // The archived one stays in the list while it is the open one.
+    s.reopen(3, here, Told {})
+    assert [p.id for p in s.talks_of(here)] == [4, 3, 1]
+}
+
+test "a conversation is named after the first thing the person wrote" {
+    let told = told_with("Quita \"esto\"\ny lo demás")
+    assert first_ask(told) == "Quita \"esto\" y lo demás"
+    assert first_ask(told_with("")).is_empty() && first_ask("").is_empty() && first_ask("{\"otra\":1}").is_empty()
+    let long = first_ask(told_with("una regla con ñ \"y\" más ".repeat(40))[0..401].clone())
+    assert long.starts_with("una regla con ñ \"y\" más una") && long.ends_with("…")
+}
+
+fn told_with(ask: str) -> str { std.json.encode(Told { turns: [Turn { ask: ask.clone() }] }) }
+
+test "a failure nobody saw does not look like an answer" {
+    let s = with_claude()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    s.on(.Go { at: Target {} })
+    s.hung_up(here, "sin conexión")
+    s.refresh_rows()
+    assert s.live("/web", "") is .Failed
+}
+
+test "a comparison that is gone gives way to the draft" {
+    let s = loaded()
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.snap.repos[0].docs[0].local = "otro\n"
+    s.on(.Show { tab: .Diff })
+    s.refresh_rows()
+    assert s.compare is .Disk && !s.rows.is_empty()
+    s.snap.repos[0].docs[0].local = ""
+    s.refresh_rows()
+    assert s.compare is .Mine && s.rows.is_empty()
+}
+
+test "the result of a batch says what was uploaded and what was only saved" {
+    assert lot_result(1, 0, 0, 0) == "Se subió 1 archivo." && lot_result(0, 2, 0, 0) == "Se guardaron 2 archivos."
+    assert lot_result(2, 1, 0, 0) == "Se subieron 2 archivos y se guardó 1."
+    assert lot_result(2, 1, 1, 0) == "Se subieron 2 archivos, se guardó 1 y falló 1. La lista dice por qué."
+    assert lot_result(0, 0, 3, 0) == "Fallaron 3 archivos. La lista dice por qué."
+    assert lot_result(1, 0, 0, 1) == "Se subió 1 archivo. En 1 falta un paso tuyo: la lista dice cuál."
+}

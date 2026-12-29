@@ -1,0 +1,204 @@
+/// The two screens that are not about one file: the settings and the history of audits.
+namespace kokumi
+
+/// The top of a screen, scrolled with it.
+fn page_title(mut v: ui.View<Msg>, k: Look, title: str, sub: str) {
+    words(mut v, "title", title, 22.0, ui.FACE_SEMIBOLD, k.text)
+    v.describe_heading()
+    words(mut v, "sub", sub, 13.0, ui.FACE_REGULAR, k.muted)
+}
+
+fn page(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.spacer("bar", .Fill, .Fixed(TITLEBAR))
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { top: 2.0, bottom: 28.0, left: 28.0, right: 28.0 } }) { mut v => body(mut v) }
+}
+
+// Settings
+
+fn section(mut v: ui.View<Msg>, k: Look, key: str, title: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 12.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+        words(mut v, "t", title, 14.0, ui.FACE_SEMIBOLD, k.text)
+        v.describe_heading()
+    }
+}
+
+/// A setting with its explanation on the left and its control on the right.
+fn setting(mut v: ui.View<Msg>, k: Look, key: str, title: str, help: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            words(mut v, "t", title, 13.0, ui.FACE_MEDIUM, k.text)
+            if !help.is_empty() { words(mut v, "h", help, 12.5, ui.FACE_REGULAR, k.muted) }
+        }
+        control(mut v)
+    }
+}
+
+fn settings_page(s: State, k: Look, mut v: ui.View<Msg>) {
+    let c = s.config
+    page(mut v) { mut v =>
+        page_title(mut v, k, "Ajustes", "Cada cambio se guarda al momento.")
+        if !s.config_error.is_empty() { words(mut v, "err", s.config_error, 13.0, ui.FACE_REGULAR, k.bad) }
+
+        section(mut v, k, "s-roots", "Dónde buscar repos")
+        card(mut v, k, "roots") { mut v =>
+            words(mut v, "h", "Kokumi busca en estas carpetas, hasta tres niveles. También puedes agregar la carpeta de un repo.", 12.5, ui.FACE_REGULAR, k.muted)
+            for p in c.roots {
+                v.row(p, ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.system_symbol("i", "folder", 16.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: k.accent })
+                    v.decorative()
+                    one_line(mut v, "p", to_home(s.home, p), 12.5, ui.FACE_MONO, k.text)
+                    if c.roots.len() > 1 { button(mut v, k, "drop", "Quitar", .Quiet, .Set { tweak: .DropRoot { path: p.clone() } }); v.describe_label("Quitar ${to_home(s.home, p)}") }
+                }
+            }
+            v.row("add", ui.Box { w: .Fill, h: .Hug }) { mut v => button(mut v, k, "b", "Agregar carpeta…", .Plain, .AskFolder { globals: false }) }
+        }
+
+        section(mut v, k, "s-globals", "Globales")
+        card(mut v, k, "globals") { mut v =>
+            setting(mut v, k, "dir", to_home(s.home, c.globals), if s.snap.globals.ready { "El repo donde viven tus globales. Si moviste la carpeta, dile a Kokumi dónde quedó." } else { "Aquí se creará el repo de tus globales cuando los guardes en uno." }) { mut v =>
+                button(mut v, k, "b", "Cambiar…", .Plain, .AskFolder { globals: true })
+            }
+            rule(mut v, k, "r")
+            setting(mut v, k, "guide", "Guía de auditoría", "Lo que Kokumi le pide a Claude cuando audita un archivo.") { mut v =>
+                button(mut v, k, "b", "Editar", .Plain, .Go { at: Target { path: GUIDE_PATH.clone() } })
+            }
+        }
+
+        section(mut v, k, "s-how", "Cómo trabaja")
+        card(mut v, k, "how") { mut v =>
+            setting(mut v, k, "fetch", "Consultar GitHub automáticamente", "Al abrir y cada 15 minutos. Si lo apagas, Kokumi consulta cuando tú le pides actualizar.") { mut v =>
+                toggle(mut v, k, "on", "Consultar GitHub automáticamente", c.fetch, .Set { tweak: .Fetch { on: !c.fetch } })
+            }
+            rule(mut v, k, "r")
+            setting(mut v, k, "key", "Usar ANTHROPIC_API_KEY", "Apagado, los chats y las auditorías usan tu sesión de Claude Code. Encendido, pueden cobrarse a la cuenta de esa llave.") { mut v =>
+                toggle(mut v, k, "on", "Usar ANTHROPIC_API_KEY", c.audit_with_api_key, .Set { tweak: .ApiKey { on: !c.audit_with_api_key } })
+            }
+        }
+
+        section(mut v, k, "s-repos", "Repos en la lista")
+        card(mut v, k, "repos") { mut v =>
+            if s.snap.repos.is_empty() && c.hidden.is_empty() { words(mut v, "none", "No encontré repos en esas carpetas.", 12.5, ui.FACE_REGULAR, k.muted) }
+            for r in s.snap.repos { if !c.hidden.contains(r.root) { repo_switch(s, r.name, r.root, true, k, mut v) } }
+            for p in c.hidden { repo_switch(s, base_name(p), p, false, k, mut v) }
+        }
+
+        v.row("file", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { top: 8.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+            v.col("t", ui.Box { w: .Fill, h: .Hug }) { mut v => words(mut v, "t", "Todo esto vive en config.json, por si prefieres editarlo a mano.", 12.5, ui.FACE_REGULAR, k.muted) }
+            button(mut v, k, "b", "Abrir la carpeta", .Quiet, .Open { url: "${s.home}/Library/Application Support/Kokumi" })
+        }
+    }
+}
+
+fn repo_switch(s: State, name: str, root: str, on: bool, k: Look, mut v: ui.View<Msg>) {
+    v.row(root, ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 10.0 }) { mut v =>
+        words(mut v, "n", name, 13.0, ui.FACE_MEDIUM, if on { k.text } else { k.muted })
+        one_line(mut v, "p", to_home(s.home, root), 11.5, ui.FACE_MONO, k.muted)
+        toggle(mut v, k, "on", "Mostrar $name", on, .Set { tweak: .Hide { path: root.clone(), on } })
+    }
+}
+
+// History
+
+/// The file of an audit, with the name of its repo.
+fn name_of(s: State, at: Target) -> str {
+    if at.root.is_empty() { return title_of(at) }
+    "${repo_name(s, at.root)} / ${at.path}"
+}
+
+fn repo_name(s: State, root: str) -> str { if s.snap.repo(root) is .Some(r) { r.name.clone() } else { base_name(root) } }
+
+fn history_page(s: State, k: Look, mut v: ui.View<Msg>) {
+    let list = s.listed()
+    let shelved = (s.past.find_index { p => p.archived }) is .Some(_)
+    page(mut v) { mut v =>
+        page_title(mut v, k, "Historial", if s.past_of is .Some(of) { "Lo que hablaste con Claude de ${name_of(s, of)}." } else { "Tus chats y auditorías con Claude. Se guardan solo en esta Mac." })
+        v.row("tools", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, gap: 4.0 }) { mut v =>
+            if shelved || s.archived {
+                tab_button(mut v, k, "live", "Activos", !s.archived, .ShowArchived { on: false })
+                tab_button(mut v, k, "shelved", "Archivados", s.archived, .ShowArchived { on: true })
+            }
+            v.space()
+            if s.past_of is .Some(of) {
+                button(mut v, k, "file", "Volver al archivo", .Quiet, .Go { at: of.clone() })
+                button(mut v, k, "all", "Ver todo el historial", .Plain, .OpenHistory { of: .None })
+            }
+        }
+        let audits = [p.clone() for p in list if !p.task && !p.talk]
+        if s.past_of.is_some() && audits.len() > 1 { trend(audits, k, mut v) }
+        if !s.history_error.is_empty() { words(mut v, "err", s.history_error, 13.0, ui.FACE_REGULAR, k.bad) }
+        if list.is_empty() && s.history_error.is_empty() { words(mut v, "none", if s.archived { "No hay nada archivado." } else if s.past.is_empty() { "Todavía no hay chats. Abre un archivo y elige Chat." } else { "No hay nada activo." }, 13.0, ui.FACE_REGULAR, k.muted) }
+        for p in list { session_card(s, p, k, mut v) }
+    }
+}
+
+/// How a file changed from its first audit to the last one.
+fn trend(list: Vec<Session>, k: Look, mut v: ui.View<Msg>) {
+    let most: u64 = 1
+    for p in list { most = std.num.max(most, p.findings) }
+    let from = if list.len() > 12 { list.len() - 12 } else { 0 }
+    let old = list[list.len() - 1 - from]
+    let new = list[0]
+    card(mut v, k, "trend") { mut v =>
+        words(mut v, "t", "Hallazgos en cada auditoría, de la más antigua a la más reciente", 12.5, ui.FACE_MEDIUM, k.text)
+        v.row("bars", ui.Box { w: .Fill, h: .Fixed(76.0), align: .End, gap: 8.0 }) { mut v =>
+            for n in from..list.len() {
+                let p = list[list.len() - 1 - n]
+                v.col_ix(n, ui.Box { w: .Fixed(28.0), h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                    words(mut v, "n", "${p.findings}", 11.5, ui.FACE_MEDIUM, k.text)
+                    let high = v.style(ui.Style { bg: .Some(k.bad), radius: 2.0 })
+                    let rest = v.style(ui.Style { bg: .Some(k.brand), radius: 2.0 })
+                    let unit: f32 = 52.0 / most.to_f32()
+                    if p.high > 0 { v.rect("high", ui.Box { w: .Fixed(18.0), h: .Fixed(p.high.to_f32() * unit), style: high }); v.decorative() }
+                    if p.findings > p.high { v.rect("rest", ui.Box { w: .Fixed(18.0), h: .Fixed((p.findings - p.high).to_f32() * unit), style: rest }); v.decorative() }
+                    if p.findings == 0 { v.rect("zero", ui.Box { w: .Fixed(18.0), h: .Fixed(2.0), style: rest }); v.decorative() }
+                }
+                v.describe_label("${p.when}: ${count_findings(p.findings)}, ${p.high} importantes")
+            }
+        }
+        v.row("key", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            dot(mut v, "a", k.bad)
+            words(mut v, "at", "Importantes", 11.5, ui.FACE_REGULAR, k.muted)
+            dot(mut v, "b", k.brand)
+            words(mut v, "bt", "Los demás", 11.5, ui.FACE_REGULAR, k.muted)
+            v.space()
+            words(mut v, "len", if old.before == new.after { count_lines(new.after) } else { "De ${old.before} a ${count_lines(new.after)}" }, 11.5, ui.FACE_REGULAR, k.muted)
+        }
+    }
+}
+
+fn session_card(s: State, p: Session, k: Look, mut v: ui.View<Msg>) {
+    card(mut v, k, "p${p.id}") { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            one_line(mut v, "name", if s.past_of.is_some() { title_of_talk(p) } else { name_of(s, p.at) }, 14.0, ui.FACE_SEMIBOLD, k.text)
+            words(mut v, "when", p.when, 12.0, ui.FACE_REGULAR, k.muted)
+        }
+        if s.past_of.is_none() && !p.ask.is_empty() && !p.task { one_line(mut v, "ask", p.ask, 12.5, ui.FACE_MEDIUM, k.text) }
+        if !p.summary.is_empty() { words(mut v, "sum", p.summary, 12.5, ui.FACE_REGULAR, k.muted) }
+        if p.at.is_lot() { v.row("marks", ui.Box { w: .Fill, h: .Hug }) { mut v => chip(mut v, "n", count_files(p.findings), k.sky) } }
+        else { v.row("marks", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            chip(mut v, "n", if p.task { "Cambio en lote" } else if p.talk { "Chat" } else { count_findings(p.findings) }, k.sky)
+            if p.high > 0 { chip(mut v, "high", if p.high == 1 { "1 importante" } else { "${p.high} importantes" }, k.blush) }
+            if p.done > 0 && !p.talk { chip(mut v, "done", "${p.done} de ${p.last} atendidos", k.mint) }
+            words(mut v, "len", if !p.used { if p.talk { "Sin cambios al archivo" } else { "No usaste la propuesta" } } else if p.before == p.after { count_lines(p.after) } else { "De ${p.before} a ${count_lines(p.after)}" }, 12.0, ui.FACE_REGULAR, k.muted)
+        } }
+        v.row("do", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            for i in 0..p.links.len() { v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => link_button(p.links[i], k, mut v) } }
+            v.space()
+            button(mut v, k, "forget", "Eliminar…", .Quiet, .AskForget { id: p.id })
+            button(mut v, k, "shelve", if p.archived { "Recuperar" } else { "Archivar" }, .Quiet, .Shelve { id: p.id, on: !p.archived })
+            button(mut v, k, "open", "Abrir", .Plain, .OpenSession { id: p.id })
+        }
+    }
+}
+
+/// What came out of the audit, and a way to see it.
+fn link_button(l: Link, k: Look, mut v: ui.View<Msg>) {
+    let short = if l.commit.len() > 7 { l.commit[0..7].clone() } else { l.commit.clone() }
+    let label = match l.kind {
+        "pr" => "PR #${base_name(l.url)}${match l.state { "MERGED" => ", integrado", "CLOSED" => ", cerrado", _ => "" }}"
+        "commit" => "Commit $short"
+        "branch" => "Rama con el commit $short"
+        _ => "Guardado en tu disco"
+    }
+    if l.url.is_empty() { chip(mut v, "l", label, k.mint) } else { button(mut v, k, "l", label, .Plain, .Open { url: l.url.clone() }) }
+}

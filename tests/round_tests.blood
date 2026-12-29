@@ -1,0 +1,223 @@
+/// What a review of the audit, the history and the settings found, so it does not come back.
+namespace kokumi
+
+/// A repo on this Mac with an answer waiting: three findings, of which the last changes nothing.
+fn answered_state() -> State {
+    let s = loaded()
+    let here = at("/local", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.RunAudit)
+    let list = two(["A", "B"])
+    list.push(Finding { severity: "medium", title: "C", detail: "d" })
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "línea de A\nviejo\nlínea de B\n", findings: list }))
+    s.notes.clear()
+    s
+}
+
+/// How many questions the history has of one audit.
+fn turns_kept(t: Tools, id: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_history(history_path(t))?
+    defer db.close()
+    if read_session(mut db, id)? is .Some(found) { found.1.turns.len() } else { 0 }
+}
+
+test "discarding the draft gives the proposal back" {
+    let s = answered_state()
+    s.on(.UseProposal)
+    assert s.chats[0].turns[0].done == [0, 1] && s.drafts.len() == 1
+    s.notes.clear()
+    s.on(.AskDiscard)
+    s.on(.Discard)
+    assert s.drafts.is_empty() && s.chats[0].proposed.is_some() && s.chats[0].used.is_none() && s.chats[0].turns[0].done.is_empty()
+    assert s.notes.len() == 1 && !s.moved(s.at)
+    s.on(.UseProposal)
+    assert s.drafts.len() == 1
+}
+
+test "undoing waits for a save, and leaves the marks the person made" {
+    let s = answered_state()
+    s.on(.UseAndSave)
+    assert s.saving
+    s.on(.UndoProposal)
+    s.on(.AskDiscard)
+    assert s.chats[0].used.is_some() && s.drafts.len() == 1 && s.dialog is .None
+    s.saving = false
+    s.on(.Check { ix: 2 })
+    s.on(.UndoProposal)
+    assert s.chats[0].turns[0].done == [2] && s.drafts.is_empty()
+    // Once it is saved there is nothing to take back, not even by discarding a later edit.
+    s.jobs.clear()
+    s.on(.UseAndSave)
+    let job = s.jobs.pop()?
+    s.finish(job.work, true, std.json.encode(Said { message: "Guardado en tu disco." }), "")
+    assert s.chats[0].undo.is_none() && s.chats[0].used.is_some()
+}
+
+test "a question about a file that is gone is not sent and loses nothing" {
+    let s = answered_state()
+    s.on(.Ask { text: "otra cosa" })
+    let _ = s.snap.repos.try_remove(1)
+    s.wires.clear()
+    s.on(.Send)
+    s.on(.RunAudit)
+    s.on(.AskAgain)
+    assert s.wires.is_empty() && s.chats[0].ask == "otra cosa" && s.chats[0].proposed.is_some() && s.toast.is_some()
+}
+
+test "Claude knows about the pull request that is still open" {
+    let s = loaded()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.pulls.push(Pull { at: here.clone(), text: "dos\n", url: "https://github.com/acme/web/pull/1" })
+    s.on(.RunAudit)
+    assert sent(mut s).1.contains("PR abierto")
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "tres\n" }))
+    s.wires.clear()
+    s.on(.Ask { text: "sigue" })
+    s.on(.Send)
+    let (line, _) = sent(mut s)
+    assert line.contains("sigue") && line.contains("PR abierto") && s.chats[0].turns[1].ask == "sigue"
+}
+
+test "a column that goes away while it is dragged is let go" {
+    let s = loaded()
+    s.on(.Resize { column: .Side, to: 300.0, end: false })
+    assert s.dragging.is_some()
+    s.on(.ToggleSide)
+    assert s.dragging.is_none()
+}
+
+test "a repo that was not in the list has not been compared with GitHub" {
+    let old = loaded().snap
+    old.fetched = true
+    let new = loaded().snap
+    new.recall_fetch(old)
+    assert new.fetched
+    new.repos.push(Repo { root: "/otro", name: "otro", has_remote: true })
+    new.recall_fetch(old)
+    assert !new.fetched
+}
+
+test "the history keeps what was left out, the unsent message and the end of a cut answer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support", l.t.home)?
+        let s = answered_state()
+        s.on(.Check { ix: 2 })
+        // A new audit in the same turn, before anything was written.
+        s.on(.Keep { block: 0 })
+        s.on(.Ask { text: "a medias" })
+        s.on(.RunAudit)
+        assert s.chats[0].ask == "a medias"
+        take_notes(l.t, mut s, false)
+        assert s.past.len() == 1 && s.past[0].done == 1
+        s.on(.StopAudit)
+        let id = s.past[0].id
+        s.on(.OpenSession { id })
+        take_notes(l.t, mut s, false)
+        assert s.chats.len() == 1 && s.chats[0].session == id && s.chats[0].off == [0] && s.chats[0].ask == "a medias"
+
+        // Marking something while Claude works does not write down a question without its answer.
+        s.on(.Send)
+        s.on(.Check { ix: 0 })
+        take_notes(l.t, mut s, false)
+        assert turns_kept(l.t, id)? == 1
+        s.on(.StopAudit)
+        take_notes(l.t, mut s, false)
+        assert turns_kept(l.t, id)? == 2
+        // A link for an audit that is gone leaves nothing behind.
+        s.notes.push(.Link { session: 999, link: Link { kind: "saved" } })
+        take_notes(l.t, mut s, false)
+        assert l.sh("sqlite3 support/history.db 'select count(*) from links'", l.t.home)? == "0"
+    }
+}
+
+test "a history that is busy is written later, and a damaged one is kept aside" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support", l.t.home)?
+        let s = answered_state()
+        s.on(.Check { ix: 2 })
+        take_notes(l.t, mut s, false)
+        let id = s.past[0].id
+        // Another program holds the file for a second.
+        let _ = l.sh("(printf 'begin exclusive;\\n.shell touch held\\n.shell sleep 1\\ncommit;\\n' | sqlite3 support/history.db; touch free) >/dev/null 2>&1 & while [ ! -e held ]; do sleep 0.02; done", l.t.home)?
+        s.on(.Shelve { id, on: true })
+        s.on(.OpenSession { id })
+        take_notes(l.t, mut s, false)
+        assert s.history_retry && s.notes.len() == 1 && !s.past[0].archived && s.history_error.contains("otro programa")
+        s.toast = .None
+        take_notes(l.t, mut s, false)
+        assert s.toast.is_none() && s.notes.len() == 1
+        let _ = l.sh("while [ ! -e free ]; do sleep 0.05; done", l.t.home)?
+        take_notes(l.t, mut s, false)
+        assert s.past[0].archived && s.notes.is_empty() && !s.history_retry && s.history_error.is_empty()
+
+        let _ = l.sh("printf 'esto no es una base de datos, es un texto cualquiera' > support/history.db", l.t.home)?
+        s.on(.UseProposal)
+        take_notes(l.t, mut s, false)
+        assert s.chats[0].session == 0 && s.drafts[0].from == 0 && s.notes.len() == 1 && s.toast.is_some()
+        take_notes(l.t, mut s, false)
+        assert s.past.len() == 1 && s.past[0].used && s.history_error.is_empty()
+        assert l.sh("cat support/history.db.2* | head -c 4", l.t.home)? == "esto"
+    }
+}
+
+test "the audit guide can be saved the first time" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support; printf 'uno\\n' > .claude/CLAUDE.md", l.t.home)?
+        let c = Config { globals: "${l.t.home}/g" }
+        let before = read_guide(l.t, c.globals)
+        let _ = save_and_tell(l.t, c, SaveRequest { path: guide_path(l.t, c.globals), text: "mía\n", was: before })?
+        assert read_guide(l.t, c.globals) == "mía\n"
+        let _ = adopt(l.t, c.globals, false)?
+        // The new repo has no guide yet, so the one on screen is still the one in the support folder.
+        let _ = save_and_tell(l.t, c, SaveRequest { path: GUIDE_PATH.clone(), text: "otra\n", was: "mía\n", global: true })?
+        assert read_guide(l.t, c.globals) == "otra\n"
+        assert (try save_and_tell(l.t, c, SaveRequest { path: GUIDE_PATH.clone(), text: "x\n", was: "mía\n", global: true })).is_err()
+    }
+}
+
+test "the globals only move to a folder that can hold them, and unknown settings stay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let _ = l.sh("mkdir -p support otra/x vacia; git init -q trabajo; printf 'uno\\n' > .claude/CLAUDE.md; printf '{\"nota\":\"mia\",\"globals\":\"~/g\",\"hiden\":[1,{\"a\":null}]}' > support/config.json", t.home)?
+        assert (try tweak_config(t, .Globals { path: "${t.home}/trabajo" })).is_err()
+        assert (try tweak_config(t, .Globals { path: "${t.home}/otra" })).is_err()
+        assert tweak_config(t, .Globals { path: "${t.home}/vacia" })?.globals == "${t.home}/vacia"
+        let c = tweak_config(t, .Fetch { on: false })?
+        let text = read_file("${t.support}/config.json") ?? ""
+        assert text.contains("\"nota\": \"mia\"") && text.contains("hiden") && !c.fetch
+        // Even with the file edited by hand, nothing is committed in a repo made for something else.
+        assert (try repair(t, "${t.home}/trabajo", "claude/CLAUDE.md")).is_err() && !exists("${t.home}/trabajo/claude")
+
+        let _ = adopt(t, c.globals, false)?
+        let _ = l.sh("mkdir vacia2; ln -s vacia enlace; git init -q g2; mkdir g2/claude; touch g2/claude/CLAUDE.md", t.home)?
+        for bad in ["vacia2", "g2"] { assert (try tweak_config(t, .Globals { path: "${t.home}/$bad" })).is_err() }
+        // Through a link to the same folder it is still the same file.
+        assert scan_globals(t, "${t.home}/enlace").docs[0].state is .Linked
+        let _ = save_global(t, "${t.home}/enlace", "claude/CLAUDE.md", "dos\n", "")?
+        assert l.sh("git -C vacia show HEAD:claude/CLAUDE.md", t.home)? == "dos"
+        // A second global file that was never kept is not a broken link.
+        let _ = l.sh("mkdir -p .codex; printf 'codex\\n' > .codex/AGENTS.md", t.home)?
+        let g = scan_globals(t, c.globals)
+        assert g.docs[1].never_kept() && g.docs[1].lost_link(true)
+        let _ = repair(t, c.globals, "codex/AGENTS.md")?
+        assert scan_globals(t, c.globals).docs[1].state is .Linked
+        // Moving the folder in Finder and choosing it works.
+        let _ = l.sh("mv vacia movida", t.home)?
+        assert tweak_config(t, .Globals { path: "${t.home}/movida" })?.globals == "${t.home}/movida"
+        // A root can be a repo itself.
+        assert find_repos(["${t.home}/trabajo"]).len() == 1 && find_repos([t.home.clone(), "${t.home}/trabajo"]).len() == find_repos([t.home.clone()]).len()
+    }
+}

@@ -1,0 +1,283 @@
+/// The two files every session loads, kept in one private repo. The agents read them through
+/// symbolic links, so saving is immediate and git keeps the history.
+namespace kokumi
+
+/// Where a global file lives for the agent, and inside the globals repo.
+struct Place { live: str, path: str }
+
+fn places(t: Tools) -> Vec<Place> {
+    [
+        Place { live: "${t.home}/.claude/CLAUDE.md", path: "claude/CLAUDE.md" },
+        Place { live: "${t.home}/.codex/AGENTS.md", path: "codex/AGENTS.md" },
+    ]
+}
+
+/// The path an agent reads for a file of the globals repo, or "" when no agent reads it directly.
+fn live_path(t: Tools, path: str) -> str {
+    for p in places(t) { if p.path == path { return p.live.clone() } }
+    ""
+}
+
+/// Whether there is a file at the end of `path`. A link to nowhere exists and does not resolve.
+fn resolves(path: str) -> bool needs { std.sys.Fs } {
+    // `resolve` accepts a last part that is missing, so ask for the file it found.
+    try { std.sys.Fs.exists(std.sys.Fs.resolve(path)?)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn link_target(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_link(path)? } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Two paths to the same thing, even through a folder that is a link.
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    try { exists(a) && std.sys.Fs.resolve(a)? == std.sys.Fs.resolve(b)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `live` is a link to `kept`.
+fn is_linked(live: str, kept: str) -> bool needs { std.sys.Fs } {
+    let target = link_target(live)
+    target == kept || !target.is_empty() && resolves(live) && same_file(live, kept)
+}
+
+/// A repo that Kokumi made for the globals, or a copy of it.
+fn is_globals_repo(dir: str) -> bool needs { std.sys.Fs } {
+    exists("$dir/claude/CLAUDE.md") || exists("$dir/codex/AGENTS.md") || exists("$dir/$GUIDE_PATH")
+}
+
+pub fn scan_globals(t: Tools, dir: str) -> Globals needs { std.sys.Process, std.sys.Fs } {
+    let g = Globals { dir: dir.clone(), ready: is_dir("$dir/.git") }
+    if g.ready {
+        let url = quiet(t, dir, ["config", "--get", "remote.origin.url"])
+        g.has_remote = !url.is_empty()
+        g.slug = github_slug(url)
+        let ahead = if g.has_remote { quiet(t, dir, ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"]) } else { "0" }
+        g.ahead = try { std.num.parse_u64(ahead)? } catch { _ => 0 }
+    }
+    for p in places(t) {
+        let d = GlobalDoc { live: p.live.clone(), path: p.path.clone() }
+        let kept = "$dir/${p.path}"
+        let target = link_target(p.live)
+        d.state = if is_linked(p.live, kept) { .Linked } else if !target.is_empty() && resolves(p.live) { .Elsewhere } else if target.is_empty() && exists(p.live) { .File } else { .Absent }
+        d.text = read_file(p.live) ?? ""
+        if resolves(p.live) && read_file(p.live).is_none() { d.problem = "No pude leerlo como texto UTF-8. Kokumi no lo cambia para no dañarlo." }
+        if !g.ready && !target.is_empty() && !resolves(p.live) { d.problem = "Es un enlace a $target, que ya no existe." }
+        if g.ready {
+            d.committed = try { t.run([t.git.clone(), "-C", dir.clone(), "show", "HEAD:${p.path}"], Call {})?.stdout.clone() } catch { Oops { .. } => "" }
+            if !(d.state is .Linked) { d.kept = read_file(kept) ?? "" }
+        }
+        g.docs.push(move d)
+    }
+    g.codex_override = exists("${t.home}/.codex/AGENTS.override.md")
+    g
+}
+
+/// The current time, for a file name.
+fn stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "-") }
+
+/// Copies a file before Kokumi replaces it. Returns the copy's path.
+fn back_up(t: Tools, path: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Oops } {
+    let dir = "${t.support}/backups/${stamp()}"
+    let copy = "$dir/${name.replace("/", "-")}"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file(path, copy)?
+    } catch { std.sys.IoError { kind, path } => fail oops("No pude respaldar el archivo, así que no cambié nada: ${io_message(std.sys.IoError { kind, path })}") }
+    copy
+}
+
+/// Swaps `live` for a link to `kept` in one step, so the agent never finds it missing.
+fn link_in_place(live: str, kept: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let fresh = "$live.kokumi-${std.sys.Process.pid()}"
+    try {
+        std.sys.Fs.make_dir_all(dir_name(live))?
+        std.sys.Fs.symlink(kept, fresh)?
+        std.sys.Fs.rename(fresh, live)?
+    } catch { e => { discard(fresh); fail oops("No pude enlazar $live: ${io_message(e)}") } }
+}
+
+/// A global file that is about to move, with the text it had when the move started.
+struct Moving { place: Place, text: str }
+
+/// What starts a line on standard error that says which step of a long command begins.
+priv const STEP_MARK: str = "kokumi: paso "
+
+/// The steps of `adopt`, as the window lists them.
+pub fn adopt_steps(github: bool) -> Vec<str> {
+    let out: Vec<str> = ["Copiar tus archivos", "Crear el repo en tu Mac", "Dejar los enlaces en su lugar"]
+    if github { out.push("Crear el repo privado en GitHub y subirlo") }
+    out
+}
+
+fn begin_step(n: u64, github: bool) needs { std.sys.Stdio } {
+    let all = adopt_steps(github)
+    std.sys.Stdio.eprintln("$STEP_MARK$n/${all.len()}: ${all[n - 1]}")
+}
+
+/// The last step that `said` announces, or 0.
+pub fn step_of(said: str) -> u64 {
+    let last: u64 = 0
+    for line in said.lines() {
+        if !line.starts_with(STEP_MARK) { continue }
+        let rest = line[STEP_MARK.len()..line.len()].clone()
+        last = std.num.parse_u64(rest.split("/")[0]) ?? last
+    }
+    last
+}
+
+/// `said` without the lines that announce steps, which explain no failure.
+pub fn without_steps(said: str) -> str { std.text.join([l.clone() for l in said.split("\n") if !l.starts_with(STEP_MARK)], "\n") }
+
+/// Moves the global files into a new repo at `dir` and links them back. Every original is copied
+/// first. With `github`, it also creates a private repo and pushes. The repo is prepared under
+/// another name, so a failure leaves nothing behind and can be tried again.
+pub fn adopt(t: Tools, dir: str, github: bool) -> Said needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Oops } {
+    if is_dir("$dir/.git") { fail oops("$dir ya es un repo.") }
+    if exists(dir) && !folder_is_empty(dir) { fail oops("$dir ya existe y no está vacío. Elige otra carpeta.") }
+    let found: Vec<Moving> = []
+    let left = ""
+    let home = to_home(t.home, dir)
+    begin_step(1, github)
+    for p in places(t) {
+        if !link_target(p.live).is_empty() {
+            left.push(" ${to_home(t.home, p.live)} ya era un enlace, así que lo dejé igual.")
+            continue
+        }
+        if !exists(p.live) { continue }
+        let .Some(text) = read_file(p.live) else { fail oops("${p.live} no es texto UTF-8, así que no moví nada.") }
+        found.push(Moving { place: Place { live: p.live.clone(), path: p.path.clone() }, text })
+    }
+    if found.is_empty() { fail oops("No encontré archivos globales que mover.$left") }
+    let fresh = "$dir.kokumi-${std.sys.Process.pid()}"
+    if exists(fresh) { fail oops("$fresh ya existe. Muévelo y prueba de nuevo.") }
+    try {
+        for m in found { let _ = back_up(t, m.place.live, m.place.path)? }
+        begin_step(2, github)
+        prepare(t, fresh, found)?
+        rename_into(fresh, dir)?
+    } catch { Oops { message } => {
+        try { std.sys.Fs.remove_tree(fresh)? } catch { std.sys.IoError { .. } => () }
+        fail oops("No moví nada. $message")
+    } }
+    let late = false
+    begin_step(3, github)
+    for m in found {
+        let kept = "$dir/${m.place.path}"
+        // An agent may have written while git was working.
+        if read_file(m.place.live) is .Some(now) { if now != m.text { save_file(kept, now)?; late = true } }
+        link_in_place(m.place.live, kept)?
+    }
+    if late { let _ = commit_globals(t, dir)? }
+    if !github { return Said { message: "Listo. Tus globales viven en $home.$left" } }
+    if t.gh.is_empty() { return Said { message: "Tus globales ya viven en $home. Falta subirlos: instala gh y usa Subir a GitHub.$left" } }
+    begin_step(4, github)
+    try {
+        let said = create_remote(t, dir)?
+        said.message.push(left)
+        said
+    } catch { Oops { message } => Said { message: "Tus globales ya viven en $home, pero no pude crear el repo en GitHub:\n$message" } }
+}
+
+/// Commits the texts in a new repo at `dir`.
+fn prepare(t: Tools, dir: str, found: Vec<Moving>) needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let add: Vec<str> = ["add", "-f", "--", "README.md"]
+    for m in found {
+        save_file("$dir/${m.place.path}", m.text)?
+        add.push(m.place.path.clone())
+    }
+    save_file("$dir/README.md", "# Instrucciones globales de agentes\n\n`~/.claude/CLAUDE.md` y `~/.codex/AGENTS.md` son enlaces a los archivos de esta carpeta. Los administra Kokumi.\n")?
+    let _ = t.git_in(dir, ["init", "--quiet", "-b", "main"])?
+    let _ = t.git_in(dir, add)?
+    let _ = t.git_in(dir, ["commit", "--quiet", "-m", "Guarda las instrucciones globales"])?
+}
+
+fn rename_into(from_dir: str, dir: str) needs { std.sys.Fs } fails { Oops } {
+    try { std.sys.Fs.rename(from_dir, dir)? } catch { e => fail oops("No pude crear $dir: ${io_message(e)}") }
+}
+
+fn folder_is_empty(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)?.is_empty() } catch { std.sys.IoError { .. } => false }
+}
+
+/// Creates the private GitHub repo for `dir`, named after the folder, and pushes to it.
+pub fn create_remote(t: Tools, dir: str) -> Said needs { std.sys.Process } fails { Oops } {
+    if t.gh.is_empty() { fail oops("Necesito gh para crear el repo en GitHub.") }
+    let out = t.run([t.gh.clone(), "repo", "create", base_name(dir), "--private", "--source", dir.clone(), "--remote", "origin", "--push"], Call { dir: dir.clone(), seconds: 90 })?
+    if !ok(out) { fail oops(last_words(out)) }
+    let slug = github_slug(quiet(t, dir, ["config", "--get", "remote.origin.url"]))
+    Said {
+        message: "Listo. Tus globales viven en ${to_home(t.home, dir)} y ya tienen su repo privado en GitHub."
+        url: if slug.is_empty() { "" } else { "https://github.com/$slug" }
+    }
+}
+
+/// Puts the link back after a program replaced it with a plain file. That file is what the agents
+/// have been reading, so its text wins; the repo's version stays in git and in a backup.
+pub fn repair(t: Tools, dir: str, path: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Oops } {
+    if !is_globals_repo(dir) { fail oops("$dir es un repo de otra cosa, así que no guardé ahí tus globales. Elige otra carpeta en Ajustes.") }
+    for p in places(t) {
+        if p.path != path { continue }
+        let kept = "$dir/$path"
+        let new = !exists(kept)
+        if !resolves(p.live) && exists(kept) {
+            link_in_place(p.live, kept)?
+            return "Enlace creado. Tus agentes ya leen este archivo."
+        }
+        let .Some(text) = read_file(p.live) else { fail oops("No pude leer ${p.live}.") }
+        let _ = back_up(t, p.live, "live/$path")?
+        if exists(kept) { let _ = back_up(t, kept, "repo/$path")? }
+        save_file(kept, text)?
+        link_in_place(p.live, kept)?
+        let done = if new { "Listo. El archivo ya vive en tu repo de globales." } else { "Enlace reparado. Se quedó el texto que tus agentes ya estaban leyendo." }
+        return try { commit_globals(t, dir)?; done } catch { Oops { message } => "$done Falta el commit:\n$message" }
+    }
+    fail oops("No conozco $path.")
+}
+
+/// Saves a global file. It is live at once; when the repo exists it is also committed and pushed.
+pub fn save_global(t: Tools, dir: str, path: str, text: str, title: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Oops } {
+    let live = live_path(t, path)
+    let kept = "$dir/$path"
+    if !live.is_empty() {
+        if !is_dir("$dir/.git") {
+            if exists(live) { let _ = back_up(t, live, path)? }
+            save_file(live, text)?
+            return "Guardado. Las sesiones nuevas ya lo leen."
+        }
+        let linked = is_linked(live, kept)
+        if !linked && resolves(live) { fail oops("Primero repara el enlace de $live.") }
+        save_file(kept, text)?
+        if !linked { link_in_place(live, kept)? }
+    } else { save_file(kept, text)? }
+    let message = if title.trim().is_empty() { "Actualiza $path" } else { title.trim().clone() }
+    try {
+        let _ = t.git_in(dir, ["add", "-f", "--", path.clone()])?
+        if ok(t.run([t.git.clone(), "-C", dir.clone(), "diff", "--cached", "--quiet", "--", path.clone()], Call {})?) {
+            return "No había cambios que guardar."
+        }
+        let _ = t.git_in(dir, ["commit", "--quiet", "-m", message, "--", path.clone()])?
+    } catch { Oops { message } => return "Guardado, y tus agentes ya lo leen, pero no pude hacer el commit:\n$message" }
+    push_globals(t, dir)
+}
+
+/// Commits what an agent or another editor wrote through the links, and pushes it.
+pub fn commit_globals(t: Tools, dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Oops } {
+    let paths = [p.path.clone() for p in places(t) if exists("$dir/${p.path}")]
+    let add: Vec<str> = ["add", "-f", "--"]
+    let staged: Vec<str> = [t.git.clone(), "-C", dir.clone(), "diff", "--cached", "--quiet", "--"]
+    let commit: Vec<str> = ["commit", "--quiet", "-m", "Guarda cambios hechos fuera de Kokumi", "--"]
+    for p in paths { add.push(p.clone()); staged.push(p.clone()); commit.push(p.clone()) }
+    let _ = t.git_in(dir, add)?
+    if ok(t.run(staged, Call {})?) { return "No había cambios que guardar." }
+    let _ = t.git_in(dir, commit)?
+    push_globals(t, dir)
+}
+
+/// Pushes the globals repo. The change is already live and committed, so a failure is a warning.
+pub fn push_globals(t: Tools, dir: str) -> str needs { std.sys.Process } {
+    if quiet(t, dir, ["config", "--get", "remote.origin.url"]).is_empty() { return "Guardado y con commit local." }
+    try {
+        let _ = t.git_with(dir, ["push", "--quiet", "--set-upstream", "origin", "HEAD"], Call { seconds: 60 })?
+        "Guardado y en GitHub."
+    } catch { Oops { message } => "Guardado aquí, pero no pude subirlo:\n$message" }
+}

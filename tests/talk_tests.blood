@@ -1,0 +1,139 @@
+/// Conversations that start with what the person asks for, without an audit.
+namespace kokumi
+
+fn with_claude() -> State {
+    let s = loaded()
+    s.snap.has_claude = true
+    s.snap.repos[0].docs.push(file("AGENTS.md", "reglas\n"))
+    s.snap.globals.docs.push(GlobalDoc { live: "/h/.codex/AGENTS.md", path: "codex/AGENTS.md", state: .Linked, text: "para todos\n" })
+    s
+}
+
+test "a conversation starts with what the person asks, not with an audit" {
+    let s = with_claude()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.Show { tab: .Audit })
+    assert s.tab is .Audit && s.chats.len() == 1 && s.chats[0].talk && s.chats[0].turns.is_empty() && s.focus_ask
+    // Nothing reaches Claude until there is something to ask.
+    s.on(.Send)
+    assert s.wires.is_empty()
+    s.on(.Ask { text: "Importa @AGENTS.md" })
+    s.on(.Send)
+    let (_, whole) = sent(mut s)
+    assert whole.contains("Importa @AGENTS.md") && whole.contains("reglas") && whole.contains("Cómo ayudar con un archivo") && !whole.contains("guía")
+    say(mut s, here, answer_line(Audit { summary: "Listo.", proposed: "@AGENTS.md\n" }))
+    assert s.chats[0].proposed == .Some("@AGENTS.md\n") && s.drafts.is_empty()
+    // It can start over, and the answer is not lost.
+    s.notes.clear()
+    s.on(.NewTalk)
+    assert s.chats.len() == 1 && s.chats[0].talk && s.chats[0].turns.is_empty() && s.tab is .Audit
+}
+
+test "there is no conversation where Claude cannot help" {
+    let s = with_claude()
+    s.on(.Go { at: Target { path: GUIDE_PATH.clone() } })
+    s.on(.Show { tab: .Audit })
+    assert s.chats.is_empty() && s.tab is .Edit
+    s.snap.has_claude = false
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.on(.Show { tab: .Audit })
+    s.on(.NewTalk)
+    assert s.chats.is_empty() && s.tab is .Edit
+}
+
+test "full access set before the first message goes with it, and only there" {
+    let s = with_claude()
+    let here = at("", "claude/CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.Show { tab: .Audit })
+    assert s.can_have_all(here) && !s.chats[0].full
+    s.on(.Full)
+    s.on(.RunAudit)
+    assert s.chats[0].full && !s.chats[0].talk && s.chats[0].busy
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "global\n" }))
+    s.on(.NewTalk)
+    assert !s.chats[0].full
+    s.on(.Full)
+    s.begin(here, true, false)
+    assert !s.chats[0].full
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.on(.Show { tab: .Audit })
+    s.on(.Full)
+    assert s.chats.len() == 2 && !s.chats[1].full
+}
+
+test "the import is suggested only where it is missing" {
+    let s = with_claude()
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    assert s.import_line() == "@AGENTS.md"
+    s.write(at("/web", "CLAUDE.md"), "@AGENTS.md\n")
+    assert s.import_line() == ""
+    s.on(.Go { at: at("/web", "AGENTS.md") })
+    assert s.import_line() == ""
+    // This repo has no AGENTS.md.
+    s.on(.Go { at: at("/local", "CLAUDE.md") })
+    assert s.import_line() == ""
+    s.on(.Go { at: at("", "claude/CLAUDE.md") })
+    assert s.import_line() == "@~/.codex/AGENTS.md"
+    s.write(at("", "claude/CLAUDE.md"), "@~/.codex/AGENTS.md\n\nalgo\n")
+    assert s.import_line() == ""
+    s.on(.Go { at: at("", "codex/AGENTS.md") })
+    assert s.import_line() == ""
+}
+
+test "an AGENTS.md that is not really there is never suggested" {
+    let s = with_claude()
+    // Only on this disk: a pull request would leave everyone else with a broken import.
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    let d = Doc { path: "AGENTS.md", local: "reglas\n", drift: .OnlyOnDisk }
+    s.snap.repos[0].docs[1] = d
+    assert s.import_line() == ""
+    // Without a remote it is as good as any other, unless it is this same text through a link.
+    let e = Doc { path: "AGENTS.md", local: "reglas\n", drift: .OnlyOnDisk }
+    s.snap.repos[1].docs.push(e)
+    s.on(.Go { at: at("/local", "CLAUDE.md") })
+    assert s.import_line() == "@AGENTS.md"
+    s.snap.repos[1].docs[1].local = "viejo\n"
+    assert s.import_line() == ""
+    s.on(.Go { at: at("", "claude/CLAUDE.md") })
+    s.snap.globals.docs[1].state = .Elsewhere
+    assert s.import_line() == ""
+}
+
+test "full access that is off screen does not start an audit, and the length is the one it had when asked" {
+    let s = with_claude()
+    let here = at("", "claude/CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.Show { tab: .Audit })
+    s.on(.Full)
+    s.on(.Show { tab: .Edit })
+    s.write(here, "uno\ndos\ntres\n")
+    s.on(.RunAudit)
+    assert !s.chats[0].full && s.chats[0].before == 3 && s.tab is .Audit
+}
+
+test "the history tells a conversation from an audit, and opens it as one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let _ = l.sh("mkdir -p support", l.t.home)?
+        let s = with_claude()
+        let here = at("/web", "CLAUDE.md")
+        s.on(.Go { at: here.clone() })
+        s.on(.Show { tab: .Audit })
+        s.on(.Ask { text: "\"task\":true" })
+        s.on(.Send)
+        say(mut s, here, answer_line(Audit { summary: "x", proposed: "dos\n" }))
+        take_notes(l.t, mut s, false)
+        s.on(.RunAudit)
+        say(mut s, here, answer_line(Audit { summary: "y", proposed: "tres\n" }))
+        take_notes(l.t, mut s, false)
+        assert s.past.len() == 2 && [p.id for p in s.past if p.talk].len() == 1 && [p.id for p in s.past if p.task].is_empty()
+        let id = [p.id for p in s.past if p.talk][0]
+        s.on(.OpenSession { id })
+        take_notes(l.t, mut s, false)
+        assert s.chats[0].session == id && s.chats[0].talk
+    }
+}
