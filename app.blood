@@ -42,7 +42,7 @@ pub struct Kept { pub drafts: Vec<Draft> = [], pub pulls: Vec<Pull> = [], pub pa
 
 /// What fills the window next to the sidebar. `File` is also the overview.
 @derive(Copy, Eq, Show)
-pub enum Page { File, Settings, History }
+pub enum Page { File, Settings, History, Agents }
 
 @derive(Copy, Eq, Show)
 pub enum Tab { Edit, Diff, Audit }
@@ -102,6 +102,12 @@ pub enum Msg {
     Go { at: Target }
     Show { tab: Tab }
     OpenSettings
+    OpenAgents
+    /// Shows how an agent's own file differs from AGENTS.md, or hides it.
+    CompareAgent { id: str }
+    /// Links an agent to AGENTS.md. With `take`, its text becomes AGENTS.md first.
+    Connect { id: str, take: bool }
+    Disconnect { id: str }
     /// The history of one file, or of every file.
     OpenHistory { of: Option<Target> }
     ToggleSide
@@ -189,7 +195,12 @@ pub enum Msg {
     CloseToast
 }
 
+/// An agent's own file next to AGENTS.md, as the person sees them.
+pub struct Compared { pub id: str, pub own: str, pub shared: str, pub rows: Vec<Row> }
+
 pub struct State {
+    /// The agent whose file is open in Agentes.
+    pub compared: Option<Compared> = .None
     pub snap: Snapshot = Snapshot {}
     pub loaded: bool = false
     pub scanning: bool = false
@@ -325,6 +336,11 @@ pub fn State.is_stale(s: State, at: Target) -> bool {
     if s.draft_at(at) is .Some(i) { s.drafts[i].base != s.snap.original(at) } else { false }
 }
 
+pub fn State.agent(s: State, id: str) -> Option<view Agent> {
+    for i in 0..s.snap.globals.agents.len() { if s.snap.globals.agents[i].id == id { return .Some(s.snap.globals.agents[i]) } }
+    .None
+}
+
 /// The agent no longer reads the copy in the globals repo.
 pub fn GlobalDoc.lost_link(g: GlobalDoc, ready: bool) -> bool {
     ready && (g.state is .File || g.state is .Absent && !g.kept.is_empty())
@@ -339,6 +355,7 @@ pub fn State.locked(s: State, at: Target) -> str {
         if s.snap.global(at.path) is .Some(g) {
             if g.state is .Elsewhere { return "Es un enlace a un archivo que Kokumi no maneja." }
             if !g.problem.is_empty() { return g.problem.clone() }
+            if g.live.is_empty() { return "Guarda tus globales en un repo para escribir tu AGENTS.md y conectarlo a tus agentes." }
             if g.lost_link(s.snap.globals.ready) { return if g.never_kept() { "Guárdalo en tu repo de globales para editarlo aquí." } else { "Repara el enlace para volver a editarlo aquí." } }
         }
         return ""
@@ -455,6 +472,29 @@ pub fn State.on(mut s: State, move msg: Msg) {
         }
         // A column may go away while it is being dragged, and then nobody says that the drag ended.
         .OpenSettings => { s.page = .Settings; s.config_error = ""; s.reread = true; s.dragging = .None }
+        .OpenAgents => { s.page = .Agents; s.compared = .None; s.dragging = .None }
+        .CompareAgent { id } => {
+            let open = if s.compared is .Some(c) { c.id == id } else { false }
+            s.compared = .None
+            if open { return }
+            let .Some(a) = s.agent(id) else { return }
+            let (own, shared) = (a.text.clone(), s.snap.globals.shared())
+            let rows = diff_rows(own, shared)
+            s.compared = .Some(Compared { id, own, shared, rows })
+        }
+        .Connect { id, take } => {
+            if s.saving { return }
+            let .Some(a) = s.agent(id) else { return }
+            let req = ConnectRequest { id: id.clone(), was: a.text.clone(), base: s.snap.globals.shared(), take }
+            // What the person compared, even if a scan has brought something newer.
+            if s.compared is .Some(c) { if c.id == id { req.was = c.own.clone(); req.base = c.shared.clone() } }
+            let text = "Conectando ${a.name}…"
+            s.compared = .None
+            s.setup(["connect"], text, [])
+            let last = s.jobs.len() - 1
+            s.jobs[last].input = std.json.encode(req)
+        }
+        .Disconnect { id } => s.setup(["disconnect", id], "Quitando el enlace…", [])
         .OpenHistory { of } => { s.page = .History; s.past_of = of; s.archived = false; s.dragging = .None }
         .ToggleSide => { s.panes.hidden = !s.panes.hidden; s.dirty = true; s.dragging = .None }
         .Resize { column, to, end } => {
@@ -967,12 +1007,13 @@ pub fn State.can_talk(s: State) -> bool {
 pub fn State.import_line(s: State) -> str {
     let at = s.at
     let there = Target { root: at.root.clone(), path: "codex/AGENTS.md" }
-    let line = "@~/.codex/AGENTS.md"
+    let line = ""
     if at.root.is_empty() {
         if at.path != "claude/CLAUDE.md" { return "" }
         // A link to somewhere else may well lead back to this file.
         let .Some(g) = s.snap.global(there.path) else { return "" }
         if !(g.state is .Linked || g.state is .File) { return "" }
+        line = "@${to_home(s.home, short_live(g))}"
     }
     else {
         if base_name(at.path) != "CLAUDE.md" { return "" }

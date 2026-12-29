@@ -31,19 +31,19 @@ mkdir "$work/chat" "$work/globals"
 
 # The chat of tienda / CLAUDE.md, from the question to the proposal.
 chat() {
-    KOKUMI_LAB="$work/lab1" LAB_DELAY=0.05 "$tools/lab.sh" --new "wait:1800|click:60,404|wait:500|click:416,111|wait:500|click:400,680|wait:200|film:$work/chat|wait:700|slow:Revisa que los comandos existan y quita lo que sobra.|wait:300|key:ret|wait:9500|cut"
+    KOKUMI_LAB="$work/lab1" LAB_DELAY=0.05 "$tools/lab.sh" --new "retina|wait:1800|click:60,434|wait:500|click:416,111|wait:500|click:400,680|wait:200|film:$work/chat|wait:700|slow:Revisa que los comandos existan y quita lo que sobra.|wait:300|key:ret|wait:9500|cut"
     gif "$work/chat" "$out/conversacion.gif"
 }
 
 # The globals move to a repo, and then the overview.
 globals() {
-    KOKUMI_LAB="$work/lab2" LAB_GH=2.5 "$tools/lab.sh" --new "wait:1800|click:60,186|wait:500|film:$work/globals|wait:900|click:1071,165|wait:1300|click:721,448|wait:6500|cut|click:60,58|wait:700|shot:$out/resumen.png"
+    KOKUMI_LAB="$work/lab2" LAB_GH=2.5 "$tools/lab.sh" --new "retina|wait:1800|click:60,216|wait:500|film:$work/globals|wait:900|click:1071,165|wait:1300|click:721,463|wait:6500|cut|click:60,58|wait:700|shot:$out/resumen.png|click:60,88|wait:700|shot:$out/agentes.png"
     gif "$work/globals" "$out/globales.gif"
 }
 
 # A batch with its three files ready.
 batch() {
-    KOKUMI_LAB="$work/lab3" LAB_WORK=1.5 LAB_DELAY=0.01 "$tools/lab.sh" --new "wait:1800|click:60,118|wait:600|click:400,680|type:Que todos pidan correr las pruebas antes de abrir un PR.|key:ret|wait:2500|click:1084,121|wait:4500|shot:$work/lote.png"
+    KOKUMI_LAB="$work/lab3" LAB_WORK=1.5 LAB_DELAY=0.01 "$tools/lab.sh" --new "retina|wait:1800|click:60,148|wait:600|click:400,680|type:Que todos pidan correr las pruebas antes de abrir un PR.|key:ret|wait:2500|click:1084,121|wait:4500|shot:$work/lote.png"
     sips -Z 1180 "$work/lote.png" --out "$out/lote.png" > /dev/null
 }
 

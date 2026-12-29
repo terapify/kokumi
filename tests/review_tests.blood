@@ -142,7 +142,7 @@ test "adopting leaves nothing behind when it fails, respects links, and ignores 
         assert g.docs[0].lost_link(true) && !g.docs[1].lost_link(true)
         let _ = repair(t, dir, "claude/CLAUDE.md")?
         let _ = save_global(t, dir, "codex/AGENTS.md", "codex\n", "")?
-        assert l.sh("cat .claude/CLAUDE.md .codex/AGENTS.md; git -C $dir status --porcelain", home)? == "tres\ncodex"
+        assert l.sh("cat .claude/CLAUDE.md $dir/codex/AGENTS.md; ls .codex; git -C $dir status --porcelain", home)? == "tres\ncodex"
     }
 }
 

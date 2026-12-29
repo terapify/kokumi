@@ -1,4 +1,4 @@
-/// The two screens that are not about one file: the settings and the history of audits.
+/// The screens that are not about one file: the settings, the agents and the history of audits.
 namespace kokumi
 
 /// The top of a screen, scrolled with it.
@@ -94,6 +94,69 @@ fn repo_switch(s: State, name: str, root: str, on: bool, k: Look, mut v: ui.View
         words(mut v, "n", name, 13.0, ui.FACE_MEDIUM, if on { k.text } else { k.muted })
         one_line(mut v, "p", to_home(s.home, root), 11.5, ui.FACE_MONO, k.muted)
         toggle(mut v, k, "on", "Mostrar $name", on, .Set { tweak: .Hide { path: root.clone(), on } })
+    }
+}
+
+// Agents
+
+fn agents_page(s: State, k: Look, mut v: ui.View<Msg>) {
+    let g = s.snap.globals
+    page(mut v) { mut v =>
+        page_title(mut v, k, "Agentes", "Qué instrucciones globales lee cada agente que encontré en tu Mac.")
+        v.spacer("gap", .Fill, .Fixed(6.0))
+        if g.agents.is_empty() { words(mut v, "none", "No encontré la carpeta de ningún agente que Kokumi conozca: Claude, Codex, OpenCode, Grok o Amp.", 13.0, ui.FACE_REGULAR, k.muted) }
+        if !g.ready { card(mut v, k, "adopt") { mut v =>
+            setting(mut v, k, "a", "Primero guarda tus globales en un repo", "Ahí vive el AGENTS.md que comparten los agentes que conectes.") { mut v =>
+                button(mut v, k, "b", "Guardarlos en un repo…", .Plain, .AskAdopt)
+            }
+        } }
+        for a in g.agents { agent_card(s, k, a, mut v) }
+        if g.ready && g.shared().trim().is_empty() { words(mut v, "empty", "Tu AGENTS.md está vacío. Escríbelo, o pasa el texto de un agente, para poder conectar los demás.", 12.5, ui.FACE_REGULAR, k.muted) }
+    }
+}
+
+fn agent_card(s: State, k: Look, a: Agent, mut v: ui.View<Msg>) {
+    let g = s.snap.globals
+    let n = agent_health(g, a)
+    let shared = g.shared()
+    let open = if s.compared is .Some(c) { c.id == a.id } else { false }
+    card(mut v, k, a.id) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    words(mut v, "n", a.name, 14.5, ui.FACE_SEMIBOLD, k.text)
+                    chip(mut v, "state", n.title, if n.level is .Warn { k.sun } else if a.state is .Linked { k.sky } else { k.lavender })
+                }
+                one_line(mut v, "path", to_home(s.home, a.live), 12.0, ui.FACE_MONO, k.muted)
+                words(mut v, "why", s.short(n.detail), 12.5, ui.FACE_REGULAR, k.muted)
+            }
+            if !g.ready || !a.problem.is_empty() { () }
+            else if s.saving { idle_button(mut v, k, "act", "Espera…") }
+            else if a.id == "claude" {
+                if s.snap.global(a.path) is .Some(d) { if d.lost_link(true) { button(mut v, k, "act", "Reparar enlace", .Plain, .Repair { path: a.path.clone() }) } }
+            }
+            else if a.state is .Linked { button(mut v, k, "act", "Desconectar", .Quiet, .Disconnect { id: a.id.clone() }); v.describe_label("Desconectar ${a.name}") }
+            else if a.state is .Elsewhere { () }
+            else if !a.text.trim().is_empty() && a.text != shared { button(mut v, k, "act", if open { "Cerrar" } else { "Comparar" }, .Plain, .CompareAgent { id: a.id.clone() }); v.describe_label("Comparar el archivo de ${a.name}") }
+            else if !shared.trim().is_empty() { button(mut v, k, "act", "Conectar", .Plain, .Connect { id: a.id.clone(), take: false }); v.describe_label("Conectar ${a.name}") }
+        }
+        if s.compared is .Some(c) { if open { agent_diff(s, k, a, c, mut v) } }
+    }
+}
+
+/// Both texts, and which one stays. The other goes to a backup.
+fn agent_diff(s: State, k: Look, a: Agent, c: Compared, mut v: ui.View<Msg>) {
+    v.row("sides", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        words(mut v, "a", "− el archivo de ${a.name}", 12.0, ui.FACE_REGULAR, k.bad)
+        words(mut v, "b", "+ tu AGENTS.md", 12.0, ui.FACE_REGULAR, k.good)
+    }
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fixed(std.num.min<f32>(300.0, c.rows.len().to_f32() * 21.0 + 8.0)) }) { mut v => rows_of(c.rows, k, mut v) }
+    let others = [x.name.clone() for x in s.snap.globals.agents if x.id != a.id && x.reads(s.snap.globals, SHARED)]
+    words(mut v, "note", "${if others.is_empty() { "" } else { "Si pasas su texto a tu AGENTS.md, también cambia lo que ${if others.len() == 1 { "lee" } else { "leen" }} ${some_of(others)}. " }}Kokumi guarda una copia del texto que reemplace.", 12.5, ui.FACE_REGULAR, k.muted)
+    if s.saving { return }
+    v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+        button(mut v, k, "take", "Pasar su texto a AGENTS.md", .Plain, .Connect { id: a.id.clone(), take: true })
+        if !c.shared.trim().is_empty() { button(mut v, k, "use", "Usar AGENTS.md", .Main, .Connect { id: a.id.clone(), take: false }) }
     }
 }
 

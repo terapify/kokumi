@@ -7,6 +7,7 @@
 //   key:name[:cmd|shift] a letter, "," or esc, ret, up, down
 //   size:w,h             of the content
 //   dark:1               or dark:0
+//   retina               moves the window to a Retina display, if there is one
 //   wait:ms
 //   shot:file.png        a capture of the window
 //   film:folder          8 captures a second into folder/0000.png and on, until cut
@@ -143,6 +144,15 @@ static void next(void) {
         if (p.count != 2) { fprintf(stderr, "drive: %s\n", step.UTF8String); exit(2); }
         [w setContentSize:NSMakeSize(p[0].doubleValue, p[1].doubleValue)];
         after(400);
+    } else if ([op isEqual:@"retina"]) {
+        // On a plain display the images come out at half the size.
+        for (NSScreen *screen in NSScreen.screens) {
+            if (screen.backingScaleFactor < 2) continue;
+            NSRect r = screen.visibleFrame;
+            [w setFrameOrigin:NSMakePoint(NSMidX(r) - w.frame.size.width / 2, NSMidY(r) - w.frame.size.height / 2)];
+            break;
+        }
+        after(600);
     } else if ([op isEqual:@"dark"]) {
         NSApp.appearance = [NSAppearance appearanceNamed:arg.boolValue ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
         after(300);

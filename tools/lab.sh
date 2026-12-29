@@ -44,7 +44,7 @@ make_lab() (
     rm -rf "${lab:?}"
     export HOME="$lab/home"
     support="$HOME/Library/Application Support/Kokumi"
-    mkdir -p "$lab/bin" "$lab/remotes" "$HOME/.claude" "$HOME/.codex" "$HOME/Developer" "$support"
+    mkdir -p "$lab/bin" "$lab/remotes" "$HOME/.claude" "$HOME/.codex" "$HOME/.config/opencode" "$HOME/.grok" "$HOME/Developer" "$support"
     touch "$lab/.kokumi-lab"
     print -r -- '{"roots":["~/Developer"],"fetch":false}' > "$support/config.json"
     cat > "$HOME/.gitconfig" <<X
@@ -58,6 +58,7 @@ make_lab() (
 X
     print '# Mis reglas\n\n- Responde en español.\n- Antes de borrar algo, dime qué es.\n- No hagas commit sin que te lo pida.' > "$HOME/.claude/CLAUDE.md"
     print '# Mis reglas\n\n- Responde en español.\n- No hagas commit sin que te lo pida.' > "$HOME/.codex/AGENTS.md"
+    print '# Mis reglas\n\n- Responde en español.\n- Usa ramas cortas.' > "$HOME/.config/opencode/AGENTS.md"
 
     # One file with things to fix.
     new_repo tienda

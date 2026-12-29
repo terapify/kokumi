@@ -212,8 +212,52 @@ pub fn check_globals(g: Globals) -> Vec<Notice> {
         if !d.problem.is_empty() { out.push(notice(.Bad, d.path, "No se puede editar aquí", d.problem)) }
         if !(d.state is .Absent) { check_size(mut out, d.path, d.text) }
     }
-    if g.codex_override {
-        out.push(notice(.Warn, "codex/AGENTS.md", "Codex lee otro archivo", "Existe ~/.codex/AGENTS.override.md y Codex lo usa en lugar de AGENTS.md."))
+    // Until the repo has an AGENTS.md, the file above is the one of Codex.
+    let kept = (g.docs.find_index { d => d.path == SHARED && d.state is .Linked }).is_some()
+    for a in g.agents {
+        // The one of Claude is already above.
+        let n = agent_health(g, a)
+        if a.path == SHARED && (a.id != "codex" || kept || !a.hidden_by.is_empty()) && n.level is .Warn { out.push(notice(.Warn, "", "${a.name}: ${n.title}", n.detail)) }
     }
     out
+}
+
+/// The text of the shared AGENTS.md, or "" while the globals repo does not have one.
+pub fn Globals.shared(g: Globals) -> str {
+    for d in g.docs { if d.path == SHARED && g.ready && d.state is .Linked { return d.text.clone() } }
+    ""
+}
+
+/// Whether an agent reads the global file that Kokumi shows as `path`: through a link to the globals
+/// repo, or because it is the agent's own file.
+pub fn Agent.reads(a: Agent, g: Globals, path: str) -> bool {
+    if a.path != path || !a.hidden_by.is_empty() { return false }
+    for d in g.docs { if d.path == path { return a.state is .Linked && d.state is .Linked || !(a.state is .Absent) && a.live == d.live } }
+    false
+}
+
+/// What an agent reads today, for its row in Agentes. What is broken, or says something
+/// else than AGENTS.md, is a warning: not being connected is a choice.
+pub fn agent_health(g: Globals, a: Agent) -> Notice {
+    let file = base_name(a.path)
+    if !a.hidden_by.is_empty() { return notice(.Warn, a.path, "Lee otro archivo", "Existe ${a.hidden_by} y ${a.name} lo usa en lugar de ${base_name(a.live)}.") }
+    if !a.problem.is_empty() { return notice(.Warn, a.path, "No se puede conectar", a.problem) }
+    let also = if a.id == "grok" { " También lee tu CLAUDE.md." } else if !a.also.is_empty() { " También lee ${a.also}, que Kokumi no maneja." } else { "" }
+    // What it falls back to when it has no file of its own.
+    let instead = match a.id {
+        "opencode" => "Mientras no tenga su propio AGENTS.md, lee tu CLAUDE.md. Al conectarlo lee AGENTS.md y deja de leer CLAUDE.md."
+        "grok" => "Hoy solo lee tu CLAUDE.md, y parece que no sigue sus líneas @. Al conectarlo lee los dos archivos."
+        _ => if a.also.is_empty() { "No recibe instrucciones globales." } else { "Hoy solo lee ${a.also}." }
+    }
+    match a.state {
+        .Linked => notice(.Info, a.path, "Lee tu $file", "Está conectado a tu repo de globales.$also")
+        .Elsewhere => notice(.Warn, a.path, "Su enlace va a otro lugar", "Apunta a ${a.target}, que Kokumi no maneja.")
+        .File if !g.ready => notice(.Info, a.path, "Lee su $file", "Es un archivo normal que todavía no está en git.$also")
+        .File if a.id == "claude" => notice(.Warn, a.path, "Falta el enlace", "Lee un archivo normal, así que sus cambios no se guardan en tu repo.")
+        .File if a.text == g.shared() => notice(.Info, a.path, "Lee una copia", "Dice lo mismo que tu AGENTS.md, pero no cambia cuando lo editas.$also")
+        .File => notice(.Warn, a.path, "Lee su propio archivo", "No dice lo mismo que tu AGENTS.md. Compáralos antes de conectarlo.$also")
+        .Absent if !a.target.is_empty() => notice(.Warn, a.path, "Enlace roto", "Apunta a ${a.target}, que ya no existe.")
+        .Absent if a.id == "claude" => notice(.Info, a.path, "Sin CLAUDE.md", "No recibe instrucciones globales.")
+        .Absent => notice(.Info, a.path, "Sin conectar", instead)
+    }
 }

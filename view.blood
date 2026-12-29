@@ -157,6 +157,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 if s.page is .Settings { settings_page(s, k, mut v) }
                 else if !s.loaded { waiting(s, k, mut v) }
                 else if s.page is .History { history_page(s, k, mut v) }
+                else if s.page is .Agents { agents_page(s, k, mut v) }
                 else if s.at.is_overview() { overview(s, k, mut v) }
                 else if s.at.is_lot() { lot_page(s, k, mut v) }
                 else { file_pane(s, k, mut v) }
@@ -201,14 +202,16 @@ fn side_list(s: State, k: Look, mut v: ui.View<Msg>) {
     v.col("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.spacer("bar", .Fill, .Fixed(TITLEBAR))
         v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-            side_row(mut v, k, "all", "Resumen", file && s.at.is_overview(), 0.0, .None, false, .None, .Go { at: Target {} })
-            side_row(mut v, k, "past", "Historial", s.page is .History, 0.0, .None, false, .None, .OpenHistory { of: .None })
-            side_row(mut v, k, "lot", "Cambios en lote", file && s.at.is_lot(), 0.0, .None, false, s.lot_live(), .Go { at: lot_target() })
+            page_row(mut v, k, "all", "square.grid.2x2", "Resumen", file && s.at.is_overview(), .None, .None, .Go { at: Target {} })
+            let ill = (s.snap.globals.agents.find_index { a => agent_health(s.snap.globals, a).level is .Warn }).is_some()
+            page_row(mut v, k, "agents", "terminal", "Agentes", s.page is .Agents, if ill { .Some(k.warn) } else { .None }, .None, .OpenAgents)
+            page_row(mut v, k, "past", "clock", "Historial", s.page is .History, .None, .None, .OpenHistory { of: .None })
+            page_row(mut v, k, "lot", "checklist", "Cambios en lote", file && s.at.is_lot(), .None, s.lot_live(), .Go { at: lot_target() })
             side_heading(mut v, k, "h-global", "Globales")
             for g in s.snap.globals.docs {
                 let at = Target { path: g.path.clone() }
                 let mark: Option<ui.Color> = if g.state is .File && s.snap.globals.ready || g.state is .Elsewhere { .Some(k.warn) } else { .None }
-                side_row(mut v, k, g.path, if g.path == "claude/CLAUDE.md" { "Claude" } else { "Codex" }, file && s.at == at, 0.0, mark, s.draft_at(at).is_some(), s.live("", g.path), .Go { at: at.clone() })
+                side_row(mut v, k, g.path, base_name(g.path), file && s.at == at, 0.0, mark, s.draft_at(at).is_some(), s.live("", g.path), .Go { at: at.clone() })
             }
             let guide = Target { path: GUIDE_PATH.clone() }
             side_row(mut v, k, "guide", "Guía de auditoría", file && s.at == guide, 0.0, .None, s.draft_at(guide).is_some(), .None, .Go { at: guide.clone() })
@@ -251,14 +254,24 @@ fn side_heading(mut v: ui.View<Msg>, k: Look, key: str, label: str) {
     }
 }
 
+/// One of Kokumi's own pages. The icon tells it apart from the files and repos below.
+fn page_row(mut v: ui.View<Msg>, k: Look, key: str, icon: str, label: str, on: bool, mark: Option<ui.Color>, live: Pulse, move msg: Msg) {
+    side_item(mut v, k, key, icon, label, on, 0.0, mark, false, live, move msg)
+}
+
 fn side_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, indent: f32, mark: Option<ui.Color>, edited: bool, live: Pulse, move msg: Msg) {
+    side_item(mut v, k, key, "", label, on, indent, mark, edited, live, move msg)
+}
+
+fn side_item(mut v: ui.View<Msg>, k: Look, key: str, icon: str, label: str, on: bool, indent: f32, mark: Option<ui.Color>, edited: bool, live: Pulse, move msg: Msg) {
     let bg = if on { k.picked } else { ui.Color.clear() }
     let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(k.picked), pressed_bg: .Some(k.line), radius: 7.0 })
     v.row(key, ui.Box { w: .Fill, h: .Fixed(29.0), align: .Center, gap: 7.0, style: st, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 10.0 + indent, right: 10.0 } }) { mut v =>
+        if !icon.is_empty() { v.system_symbol("icon", icon, 18.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: if on { k.accent } else { k.muted } }); v.decorative() }
         one_line(mut v, "name", label, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on || indent == 0.0 { k.text } else { k.muted })
         live_mark(mut v, k, live)
         if edited { words(mut v, "edited", "borrador", 11.0, ui.FACE_REGULAR, k.accent) }
-        if mark is .Some(c) { dot(mut v, "mark", c) }
+        if mark is .Some(c) { v.system_symbol("mark", "exclamationmark.triangle.fill", 14.0, 11.0, ui.FACE_REGULAR, ui.IconTint.Color { color: c }); v.describe_label("Necesita atención") }
     }
     v.on_click(move msg)
 }
@@ -321,17 +334,26 @@ fn global_card(s: State, k: Look, mut v: ui.View<Msg>) {
             else if g.ahead > 0 { button(mut v, k, "sync", if g.ahead == 1 { "Subir 1 commit" } else { "Subir ${g.ahead} commits" }, .Plain, .Sync { command: "push-globals" }) }
         }
         for g in s.snap.globals.docs {
-            let mine = g.path == "claude/CLAUDE.md"
-            file_line(mut v, k, g.path, short_live(g), line_count(g.text), if mine { .Yes } else { .No }, if mine { .No } else { .Yes }, Target { path: g.path.clone() })
+            file_row(mut v, k, g.path, to_home(s.home, short_live(g)), line_count(g.text), Target { path: g.path.clone() }) { mut v => global_readers(mut v, k, s.snap.globals, g.path) }
         }
         notices(check_globals(s.snap.globals), k, mut v)
     }
 }
 
-/// `~/.claude/CLAUDE.md`, whatever the home folder is called.
 fn count_lines(n: u64) -> str { if n == 1 { "1 línea" } else { "$n líneas" } }
 
-fn short_live(g: GlobalDoc) -> str { if g.path == "claude/CLAUDE.md" { "~/.claude/CLAUDE.md" } else { "~/.codex/AGENTS.md" } }
+/// `~/.claude/CLAUDE.md`, whatever the home folder is called. An AGENTS.md that Codex does not read
+/// has the path it has in the globals repo.
+fn short_live(g: GlobalDoc) -> str {
+    if g.path == "claude/CLAUDE.md" { "~/.claude/CLAUDE.md" } else if g.live.is_empty() { "AGENTS.md" } else if g.live.ends_with("/.codex/AGENTS.md") { "~/.codex/AGENTS.md" } else { g.live.clone() }
+}
+
+/// The agents that read a global file, in one label.
+fn global_readers(mut v: ui.View<Msg>, k: Look, g: Globals, path: str) {
+    let names = [a.name.clone() for a in g.agents if a.reads(g, path)]
+    if names.is_empty() { chip(mut v, "nobody", "Nadie lo lee", k.sun); return }
+    chip(mut v, "readers", if names.len() == 1 { "${names[0]} lo lee" } else { "${some_of(names)} lo leen" }, if path == SHARED { k.sky } else { k.lavender })
+}
 
 fn repo_card(s: State, r: Repo, k: Look, mut v: ui.View<Msg>) {
     card(mut v, k, r.root) { mut v =>
@@ -354,11 +376,15 @@ fn repo_card(s: State, r: Repo, k: Look, mut v: ui.View<Msg>) {
 
 /// A file, its length, and who loads it.
 fn file_line(mut v: ui.View<Msg>, k: Look, key: str, label: str, lines: u64, claude: Reads, codex: Reads, at: Target) {
+    file_row(mut v, k, key, label, lines, at) { mut v => readers(mut v, k, claude, codex) }
+}
+
+fn file_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, lines: u64, at: Target, who: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { hover_bg: .Some(k.line), radius: 6.0 })
     v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         one_line(mut v, "path", label, 12.5, ui.FACE_MONO, k.text)
         words(mut v, "n", count_lines(lines), 12.0, ui.FACE_REGULAR, k.muted)
-        readers(mut v, k, claude, codex)
+        who(mut v)
     }
     v.on_click(.Go { at: at.clone() })
 }
@@ -392,7 +418,7 @@ fn file_pane(s: State, k: Look, mut v: ui.View<Msg>) {
         v.row("title", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
             one_line(mut v, "path", title_of(at), 19.0, ui.FACE_SEMIBOLD, k.text)
             if at.root.is_empty() {
-                if at.path != GUIDE_PATH { let mine = at.path == "claude/CLAUDE.md"; readers(mut v, k, if mine { .Yes } else { .No }, if mine { .No } else { .Yes }) }
+                if at.path != GUIDE_PATH { global_readers(mut v, k, s.snap.globals, at.path) }
             } else if s.snap.repo(at.root) is .Some(r) {
                 if r.doc(at.path) is .Some(d) { readers(mut v, k, claude_reads(r, d), codex_reads(d)) }
             }
@@ -432,14 +458,14 @@ fn running(s: State) -> bool {
 }
 
 fn title_of(at: Target) -> str {
-    if at.path == GUIDE_PATH { "Guía de auditoría" } else if at.is_lot() { "Cambios en lote" } else if at.path == "claude/CLAUDE.md" { "Global de Claude" } else if at.path == "codex/AGENTS.md" && at.root.is_empty() { "Global de Codex" } else { at.path.clone() }
+    if at.path == GUIDE_PATH { "Guía de auditoría" } else if at.is_lot() { "Cambios en lote" } else if at.path == "claude/CLAUDE.md" { "CLAUDE.md global" } else if at.path == "codex/AGENTS.md" && at.root.is_empty() { "AGENTS.md global" } else { at.path.clone() }
 }
 
 fn where_of(s: State) -> str {
     let at = s.at
     if at.root.is_empty() {
         if at.path == GUIDE_PATH { return "Lo que Kokumi le pide a Claude cuando audita un archivo." }
-        return if s.snap.global(at.path) is .Some(g) { short_live(g) } else { "" }
+        return if s.snap.global(at.path) is .Some(g) { to_home(s.home, short_live(g)) } else { "" }
     }
     let .Some(r) = s.snap.repo(at.root) else { return "" }
     let n = line_count(s.text_at(at))
@@ -1085,7 +1111,8 @@ fn dialogs(s: State, k: Look, mut v: ui.View<Msg>) {
         dialog_buttons(mut v, k, "Eliminar", .Danger, .Forget)
     }
     sheet(mut v, k, "adopt", s.dialog is .Adopt, "Guardar tus globales en un repo") { mut v =>
-        words(mut v, "t", "Kokumi copia los originales, los mueve a una carpeta con git, ${to_home(s.home, s.snap.globals.dir)}, y deja un enlace en su lugar. Claude y Codex los siguen leyendo igual, y cada cambio queda en git.", 13.0, ui.FACE_REGULAR, k.muted)
+        words(mut v, "t", "Kokumi copia los originales, los mueve a una carpeta con git, ${to_home(s.home, s.snap.globals.dir)}, y deja un enlace en su lugar. Tus agentes los siguen leyendo igual, y cada cambio queda en git.", 13.0, ui.FACE_REGULAR, k.muted)
+        words(mut v, "moves", adopt_moves(s), 13.0, ui.FACE_REGULAR, k.muted)
         words(mut v, "t2", "${if s.snap.has_gh { "Si quieres, también crea el repo privado ${base_name(s.snap.globals.dir)} en GitHub. " } else { "" }}Tus credenciales y las sesiones de tus agentes no se tocan.", 13.0, ui.FACE_REGULAR, k.muted)
         v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
             button(mut v, k, "cancel", "Cancelar", .Quiet, .CloseDialog)
@@ -1102,6 +1129,15 @@ fn published_stays(s: State) -> str {
 }
 
 /// An empty `label` means the work is on its way.
+/// Which files `adopt` moves.
+fn adopt_moves(s: State) -> str {
+    let out: Vec<str> = []
+    let shared = false
+    for d in s.snap.globals.docs { if d.state is .File { out.push(to_home(s.home, d.live)) }; if d.path == SHARED && !(d.state is .Absent) { shared = true } }
+    if !shared { for a in s.snap.globals.agents { if a.path == SHARED && a.state is .File && !a.text.trim().is_empty() { out.push(to_home(s.home, a.live)); break } } }
+    if out.is_empty() { "Todavía no tienes archivos globales: empezarás con un AGENTS.md vacío." } else { "Va a mover: ${std.text.join(out, ", ")}." }
+}
+
 fn dialog_buttons(mut v: ui.View<Msg>, k: Look, label: str, act: Act, move msg: Msg) {
     v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
         if label.is_empty() { idle_button(mut v, k, "ok", "Publicando…") }

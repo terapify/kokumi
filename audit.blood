@@ -53,7 +53,7 @@ La persona quiere cambiar algo de este archivo o preguntar por él. Haz lo que p
 
 Si pide que `CLAUDE.md` importe `AGENTS.md`:
 
-- Claude Code carga otro archivo con una línea `@ruta`, fuera de bloques de código. La ruta es relativa a la carpeta de `CLAUDE.md`: en un repo suele ser `@AGENTS.md`, o `@../AGENTS.md` desde `.claude/CLAUDE.md`. Entre los globales es `@~/.codex/AGENTS.md`: no existe un `~/.claude/AGENTS.md`.
+- Claude Code carga otro archivo con una línea `@ruta`, fuera de bloques de código. La ruta es relativa a la carpeta de `CLAUDE.md`: en un repo suele ser `@AGENTS.md`, o `@../AGENTS.md` desde `.claude/CLAUDE.md`. Entre los globales es la ruta del `AGENTS.md` global que viene con el archivo, por ejemplo `@~/.codex/AGENTS.md`: no existe un `~/.claude/AGENTS.md`.
 - Pon la línea al principio y debajo solo lo que es de Claude Code. Quita lo que el archivo importado ya dice.
 - Compara los dos antes de quitar nada. Si `CLAUDE.md` tiene una regla general que falta en `AGENTS.md`, déjala y dilo como hallazgo, porque borrarla la perdería.
 """

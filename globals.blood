@@ -12,6 +12,55 @@ fn places(t: Tools) -> Vec<Place> {
     ]
 }
 
+/// The one AGENTS.md that every agent but Claude can share. The folder is Codex's for the repos that
+/// already exist.
+const SHARED: str = "codex/AGENTS.md"
+
+/// A coding agent: the folder that says it is here, the file it reads, and what goes there.
+struct Spot { id: str, name: str, folder: str, live: str, path: str }
+
+fn agent_spots(t: Tools) -> Vec<Spot> {
+    let h = t.home.clone()
+    [
+        Spot { id: "claude", name: "Claude", folder: "$h/.claude", live: "$h/.claude/CLAUDE.md", path: "claude/CLAUDE.md" },
+        Spot { id: "codex", name: "Codex", folder: "$h/.codex", live: "$h/.codex/AGENTS.md", path: SHARED.clone() },
+        Spot { id: "opencode", name: "OpenCode", folder: "$h/.config/opencode", live: "$h/.config/opencode/AGENTS.md", path: SHARED.clone() },
+        Spot { id: "grok", name: "Grok", folder: "$h/.grok", live: "$h/.grok/AGENTS.md", path: SHARED.clone() },
+        Spot { id: "amp", name: "Amp", folder: "$h/.config/amp", live: "$h/.config/amp/AGENTS.md", path: SHARED.clone() },
+    ]
+}
+
+/// Whether a file exists and says something. An empty one never wins over another.
+fn says_something(path: str) -> bool needs { std.sys.Fs } { exists(path) && !(read_file(path) ?? "?").trim().is_empty() }
+
+fn scan_agents(t: Tools, dir: str) -> Vec<Agent> needs { std.sys.Fs } {
+    let out: Vec<Agent> = []
+    for p in agent_spots(t) {
+        if !is_dir(p.folder) { continue }
+        let a = Agent { id: p.id.clone(), name: p.name.clone(), live: p.live.clone(), path: p.path.clone() }
+        let kept = "$dir/${p.path}"
+        let target = link_target(p.live)
+        // A link to a file that is gone is not a connection, wherever it points.
+        a.state = if exists(kept) && resolves(p.live) && is_linked(p.live, kept) { .Linked } else if !target.is_empty() { .Elsewhere } else if exists(p.live) { .File } else { .Absent }
+        if a.state is .Elsewhere { a.target = target.clone() }
+        if a.state is .Elsewhere && !resolves(p.live) { a.state = .Absent }
+        if a.state is .File {
+            if read_file(p.live) is .Some(text) { a.text = text } else { a.problem = "Su archivo no es texto UTF-8. Kokumi no lo cambia para no dañarlo." }
+        }
+        if p.id == "codex" && says_something("${p.folder}/AGENTS.override.md") { a.hidden_by = "~/.codex/AGENTS.override.md" }
+        if p.id == "amp" && says_something("${t.home}/.config/AGENTS.md") { a.also = "~/.config/AGENTS.md" }
+        out.push(move a)
+    }
+    out
+}
+
+/// The file that holds a global's text: the one Kokumi shows, compares and saves.
+fn text_path(t: Tools, dir: str, path: str) -> str needs { std.sys.Fs } {
+    let live = live_path(t, path)
+    let kept = "$dir/$path"
+    if path == SHARED && is_dir("$dir/.git") && exists(kept) || live.is_empty() || !resolves(live) { kept } else { live }
+}
+
 /// The path an agent reads for a file of the globals repo, or "" when no agent reads it directly.
 fn live_path(t: Tools, path: str) -> str {
     for p in places(t) { if p.path == path { return p.live.clone() } }
@@ -66,9 +115,21 @@ pub fn scan_globals(t: Tools, dir: str) -> Globals needs { std.sys.Process, std.
             d.committed = try { t.run([t.git.clone(), "-C", dir.clone(), "show", "HEAD:${p.path}"], Call {})?.stdout.clone() } catch { Oops { .. } => "" }
             if !(d.state is .Linked) { d.kept = read_file(kept) ?? "" }
         }
+        if p.path == SHARED {
+            if g.ready && exists(kept) {
+                // The repo is the source, even if Codex is not here or reads something else.
+                if !(d.state is .Linked && resolves(p.live)) { d.live = kept.clone() }
+                d.state = .Linked
+                d.kept = ""
+                d.text = read_file(kept) ?? ""
+                d.problem = if read_file(kept).is_none() { "No pude leerlo como texto UTF-8. Kokumi no lo cambia para no dañarlo." } else { "" }
+            } else if d.state is .Absent && target.is_empty() {
+                if g.ready { d.live = kept.clone() } else if !is_dir("${t.home}/.codex") { d.live = "" }
+            }
+        }
         g.docs.push(move d)
     }
-    g.codex_override = exists("${t.home}/.codex/AGENTS.override.md")
+    g.agents = scan_agents(t, dir)
     g
 }
 
@@ -147,7 +208,16 @@ pub fn adopt(t: Tools, dir: str, github: bool) -> Said needs { std.sys.Process, 
         let .Some(text) = read_file(p.live) else { fail oops("${p.live} no es texto UTF-8, así que no moví nada.") }
         found.push(Moving { place: Place { live: p.live.clone(), path: p.path.clone() }, text })
     }
-    if found.is_empty() { fail oops("No encontré archivos globales que mover.$left") }
+    // Without a file of Codex, the AGENTS.md of another agent is the one to share.
+    if link_target(live_path(t, SHARED)).is_empty() && (found.find_index { m => m.place.path == SHARED }).is_none() {
+        for p in agent_spots(t) {
+            if p.path != SHARED || !link_target(p.live).is_empty() || !says_something(p.live) { continue }
+            let .Some(text) = read_file(p.live) else { fail oops("${p.live} no es texto UTF-8, así que no moví nada.") }
+            found.push(Moving { place: Place { live: p.live.clone(), path: SHARED.clone() }, text })
+            break
+        }
+    }
+    if found.is_empty() && !left.is_empty() { fail oops("No encontré archivos globales que mover.$left") }
     let fresh = "$dir.kokumi-${std.sys.Process.pid()}"
     if exists(fresh) { fail oops("$fresh ya existe. Muévelo y prueba de nuevo.") }
     try {
@@ -185,7 +255,9 @@ fn prepare(t: Tools, dir: str, found: Vec<Moving>) needs { std.sys.Process, std.
         save_file("$dir/${m.place.path}", m.text)?
         add.push(m.place.path.clone())
     }
-    save_file("$dir/README.md", "# Instrucciones globales de agentes\n\n`~/.claude/CLAUDE.md` y `~/.codex/AGENTS.md` son enlaces a los archivos de esta carpeta. Los administra Kokumi.\n")?
+    // Someone who starts from nothing gets an AGENTS.md to write in.
+    if found.is_empty() { save_file("$dir/$SHARED", "")?; add.push(SHARED.clone()) }
+    save_file("$dir/README.md", "# Instrucciones globales de agentes\n\n`~/.claude/CLAUDE.md` y el `AGENTS.md` global de cada agente conectado son enlaces a los archivos de esta carpeta. Los administra Kokumi.\n")?
     let _ = t.git_in(dir, ["init", "--quiet", "-b", "main"])?
     let _ = t.git_in(dir, add)?
     let _ = t.git_in(dir, ["commit", "--quiet", "-m", "Guarda las instrucciones globales"])?
@@ -223,6 +295,8 @@ pub fn repair(t: Tools, dir: str, path: str) -> str needs { std.sys.Process, std
             link_in_place(p.live, kept)?
             return "Enlace creado. Tus agentes ya leen este archivo."
         }
+        // Other agents read the shared file too, so the person has to compare the two first.
+        if path == SHARED && exists(kept) && !is_linked(p.live, kept) { fail oops("Tu AGENTS.md ya está en el repo. Compara los dos textos en Agentes.") }
         let .Some(text) = read_file(p.live) else { fail oops("No pude leer ${p.live}.") }
         let _ = back_up(t, p.live, "live/$path")?
         if exists(kept) { let _ = back_up(t, kept, "repo/$path")? }
@@ -234,17 +308,70 @@ pub fn repair(t: Tools, dir: str, path: str) -> str needs { std.sys.Process, std
     fail oops("No conozco $path.")
 }
 
+/// The agent called `id`, if AGENTS.md is what it reads.
+fn sharing_spot(t: Tools, id: str) -> Spot fails { Oops } {
+    for p in agent_spots(t) { if p.id == id && p.path == SHARED { return Spot { id: p.id.clone(), name: p.name.clone(), folder: p.folder.clone(), live: p.live.clone(), path: p.path.clone() } } }
+    fail oops("No sé conectar $id.")
+}
+
+/// Makes an agent read the shared AGENTS.md through a link.
+pub fn connect(t: Tools, dir: str, req: ConnectRequest) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Oops } {
+    let p = sharing_spot(t, req.id)?
+    let kept = "$dir/$SHARED"
+    if !is_dir("$dir/.git") || !is_globals_repo(dir) { fail oops("Primero guarda tus globales en un repo.") }
+    if !is_dir(p.folder) { fail oops("No encontré la carpeta de ${p.name}.") }
+    if exists(kept) && resolves(p.live) && is_linked(p.live, kept) { return "${p.name} ya lee tu AGENTS.md." }
+    let target = link_target(p.live)
+    if !target.is_empty() && resolves(p.live) { fail oops("${p.live} es un enlace a $target, que Kokumi no maneja. No lo cambié.") }
+    let own = ""
+    if target.is_empty() && exists(p.live) {
+        let .Some(text) = read_file(p.live) else { fail oops("${p.live} no es texto UTF-8. No lo cambié para no dañarlo.") }
+        own = text
+    }
+    if exists(kept) && read_file(kept).is_none() { fail oops("$kept no es texto UTF-8. No lo cambié para no dañarlo.") }
+    let shared = read_file(kept) ?? ""
+    if own != req.was || shared != req.base { fail oops("Uno de los dos archivos cambió mientras los comparabas. Actualiza y vuelve a compararlos.") }
+    if (if req.take { own } else { shared }).trim().is_empty() { fail oops("Primero escribe tu AGENTS.md. Si conecto ${p.name} a un archivo vacío, se queda sin instrucciones.") }
+    let saved = ""
+    if own != shared && !own.trim().is_empty() && !req.take { saved = back_up(t, p.live, "${p.id}/AGENTS.md")? }
+    if req.take && own != shared {
+        if !shared.is_empty() { saved = back_up(t, kept, "repo/$SHARED")? }
+        save_file(kept, own)?
+    }
+    link_in_place(p.live, kept)?
+    let done = if req.take { "Tu AGENTS.md ya tiene el texto de ${p.name}, y lo leen todos los agentes conectados." } else { "${p.name} ya lee tu AGENTS.md." }
+    if !saved.is_empty() { done.push(" El texto anterior quedó en ${to_home(t.home, saved)}.") }
+    if !req.take { return done }
+    try { "$done ${commit_globals(t, dir)?}" } catch { Oops { message } => "$done Falta el commit:\n$message" }
+}
+
+/// Takes an agent's link away. Only one that leads straight to the shared file is Kokumi's to remove.
+pub fn disconnect(t: Tools, dir: str, id: str) -> str needs { std.sys.Fs } fails { Oops } {
+    let p = sharing_spot(t, id)?
+    let kept = "$dir/$SHARED"
+    let target = link_target(p.live)
+    if target.is_empty() || !(target == kept || same_file(dir_name(target), dir_name(kept)) && base_name(target) == base_name(kept)) { fail oops("${p.live} no es un enlace de Kokumi, así que no lo quité.") }
+    for i in imports(read_file("${t.home}/.claude/CLAUDE.md") ?? "") {
+        if from_home(t, i) == p.live { fail oops("Tu CLAUDE.md importa @$i: sin ese enlace, Claude también dejaría de leer tu AGENTS.md. Cambia antes esa línea por @${to_home(t.home, kept)}.") }
+    }
+    try { std.sys.Fs.remove(p.live)? } catch { e => fail oops("No pude quitar ${p.live}: ${io_message(e)}") }
+    "${p.name} ya no lee tu AGENTS.md. El archivo sigue en tu repo de globales."
+}
+
 /// Saves a global file. It is live at once; when the repo exists it is also committed and pushed.
 pub fn save_global(t: Tools, dir: str, path: str, text: str, title: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Oops } {
     let live = live_path(t, path)
     let kept = "$dir/$path"
     if !live.is_empty() {
         if !is_dir("$dir/.git") {
+            if path == SHARED && !is_dir("${t.home}/.codex") { fail oops("Primero guarda tus globales en un repo.") }
             if exists(live) { let _ = back_up(t, live, path)? }
             save_file(live, text)?
             return "Guardado. Las sesiones nuevas ya lo leen."
         }
-        let linked = is_linked(live, kept)
+        // Which agents read AGENTS.md is for the person to say, so saving it links nothing.
+        let shared = path == SHARED && (exists(kept) || !resolves(live))
+        let linked = shared || is_linked(live, kept)
         if !linked && resolves(live) { fail oops("Primero repara el enlace de $live.") }
         save_file(kept, text)?
         if !linked { link_in_place(live, kept)? }

@@ -71,13 +71,15 @@ pub enum Live {
     Elsewhere
 }
 
-/// One file every session loads: `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`.
+/// One file every session loads: `CLAUDE.md`, or the `AGENTS.md` that several agents share.
 @derive(std.Json, Eq)
 pub struct GlobalDoc {
-    /// The path the agent reads.
+    /// The path the agent reads. For an AGENTS.md that no agent reads there, the one in the globals
+    /// repo, or "" when there is nowhere to write it yet.
     pub live: str
     /// The path inside the globals repo: `claude/CLAUDE.md`.
     pub path: str
+    /// An AGENTS.md that the globals repo holds is `Linked` whatever each agent reads: see `Agent`.
     pub state: Live = .Absent
     pub text: str = ""
     /// The last committed text, or "".
@@ -98,8 +100,42 @@ pub struct Globals {
     /// Commits that GitHub does not have.
     pub ahead: u64 = 0
     pub docs: Vec<GlobalDoc> = []
-    /// `~/.codex/AGENTS.override.md` exists, and Codex reads it instead of AGENTS.md.
-    pub codex_override: bool = false
+    /// The agents whose folder is on this Mac.
+    pub agents: Vec<Agent> = []
+}
+
+/// A coding agent, and the global file it reads.
+@derive(std.Json, Eq)
+pub struct Agent {
+    pub id: str
+    pub name: str
+    /// The path it reads, and the file of the globals repo that goes there.
+    pub live: str
+    pub path: str
+    pub state: Live = .Absent
+    /// Where its link leads, when that is not the globals repo.
+    pub target: str = ""
+    /// What its own file says, when it is not a link.
+    pub text: str = ""
+    /// A file it reads instead of this one, or "".
+    pub hidden_by: str = ""
+    /// Another file it reads as well, or "".
+    pub also: str = ""
+    /// Why Kokumi cannot connect it, or "".
+    pub problem: str = ""
+}
+
+/// Links an agent to the shared AGENTS.md. Both texts are what the person saw: it stops if either
+/// one says something else by now.
+@derive(std.Json, Eq)
+pub struct ConnectRequest {
+    pub id: str
+    /// What the agent's own file said, or "".
+    pub was: str = ""
+    /// What AGENTS.md said.
+    pub base: str = ""
+    /// The agent's text becomes AGENTS.md, for every agent, instead of the other way around.
+    pub take: bool = false
 }
 
 @derive(std.Json, Eq)

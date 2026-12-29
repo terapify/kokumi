@@ -58,9 +58,8 @@ fn bad_request() -> Oops { oops("No entendí la petición.") }
 
 /// Saves a file unless it changed since the edit started.
 fn save_request(t: Tools, c: Config, req: SaveRequest) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Oops } {
-    // Compare with the file the agents read, which is the one the window showed.
-    let live = if req.global { live_path(t, req.path) } else { "" }
-    let full = if !req.global { req.path.clone() } else if !live.is_empty() && resolves(live) { live } else { "${c.globals}/${req.path}" }
+    // Compare with the file the window showed.
+    let full = if req.global { text_path(t, c.globals, req.path) } else { req.path.clone() }
     if exists(full) && read_file(full).is_none() { fail oops("$full no es texto UTF-8. No lo cambié para no dañarlo.") }
     // Until it is saved once, the guide on screen is the one that comes with Kokumi.
     let guide = req.global && req.path == GUIDE_PATH || full == guide_path(t, c.globals)
@@ -127,7 +126,13 @@ pub fn run_command(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, s
         return std.json.encode(Said { message: out.stdout.trim().clone() })
     }
     if name == "repair" && args.len() > 1 { return std.json.encode(Said { message: repair(t, c.globals, args[1])? }) }
-    fail oops("Uso: kokumi [scan [--fetch] | repo RUTA | publish | audit | save | adopt [--github] | repair ARCHIVO]")
+    if name == "connect" {
+        let text = read_request()?
+        let req = try { std.json.decode<ConnectRequest>(text)? } catch { std.json.Bad { .. } => fail bad_request() }
+        return std.json.encode(Said { message: connect(t, c.globals, req)? })
+    }
+    if name == "disconnect" && args.len() > 1 { return std.json.encode(Said { message: disconnect(t, c.globals, args[1])? }) }
+    fail oops("Uso: kokumi [scan [--fetch] | repo RUTA | publish | audit | save | adopt [--github] | repair ARCHIVO | connect | disconnect AGENTE]")
 }
 
 /// Runs a command for `main` and returns the exit status.

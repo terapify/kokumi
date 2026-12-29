@@ -1,6 +1,6 @@
 # Kokumi
 
-App nativa de macOS para revisar, editar y publicar los `CLAUDE.md` y `AGENTS.md` de todos tus repos, y los globales que Claude y Codex leen en cada sesión.
+App nativa de macOS para revisar, editar y publicar los `CLAUDE.md` y `AGENTS.md` de todos tus repos, y los globales que tus agentes leen en cada sesión.
 
 ![Resumen de Kokumi: los archivos globales y los de cada repo, qué agente lee cada uno y avisos de lo que conviene revisar](docs/resumen.png)
 
@@ -10,6 +10,7 @@ El kokumi es el sabor que casi no se nota solo, pero le da cuerpo a los demás.
 
 - **Muestra lo que de verdad leen tus agentes.** Parte de la rama principal de cada repo (`origin/main`, `master` o `prod`), no de cada copia en disco. Dice si cada archivo lo lee Claude o Codex, y avisa si los dos leen cosas distintas, si un archivo es muy largo o si tu disco tiene otra versión.
 - **Edita y publica por PR.** Escribes, revisas el diff y creas el PR sin tocar tu carpeta de trabajo, tu rama ni tu índice. Publicar directo solo aparece si la rama no está protegida.
+- **Comparte un solo `AGENTS.md` global.** Cada agente lo busca en una carpeta distinta. Kokumi te dice qué lee cada uno y lo conecta con un clic.
 - **Versiona los globales.** Mueve `~/.claude/CLAUDE.md` y `~/.codex/AGENTS.md` a un repo en tu Mac, que puede tener su copia privada en GitHub, y deja enlaces en su lugar. Si un programa rompe un enlace, lo detecta y te ofrece repararlo.
 - **Audita con Claude.** Sigue una guía en Markdown que puedes editar y propone un texto nuevo como diff. Ves en vivo qué revisa y qué escribe, y le pides ajustes en el mismo chat. Propone; tú guardas.
 - **Cambia muchos archivos a la vez.** Dices qué quieres, Claude te dice qué archivos tocaría y, cuando apruebas la lista, prepara cada uno en su propio chat. Crea un PR por repo.
@@ -58,7 +59,31 @@ Al usar una propuesta, las notas o hallazgos que resuelve quedan marcados. La ma
 
 ![Los globales pasan a un repo privado: el aviso muestra cada paso y al final ofrece abrirlo en GitHub](docs/globales.gif)
 
-**Guardarlos en un repo…** aparece en el resumen y al abrir un global. Copia tus dos archivos, los mueve a un repo en tu Mac, deja un enlace en el lugar de cada uno y, si quieres, crea el repo privado en GitHub. Tus agentes los siguen leyendo igual, y cada cambio queda en git. La guía de auditoría se guarda en el mismo repo.
+**Guardarlos en un repo…** aparece en el resumen y al abrir un global. Copia tus archivos, los mueve a un repo en tu Mac, deja un enlace en el lugar de cada uno y, si quieres, crea el repo privado en GitHub. Tus agentes los siguen leyendo igual, y cada cambio queda en git. La guía de auditoría se guarda en el mismo repo.
+
+Si no tienes `~/.codex/AGENTS.md`, usa el `AGENTS.md` de otro agente o empieza con uno vacío.
+
+### Agentes
+
+![Agentes: qué global lee cada uno, cuáles están conectados y cuál tiene su propio archivo](docs/agentes.png)
+
+No hay una ruta estándar para un `AGENTS.md` global. **Agentes** muestra los que encontró en tu Mac y qué lee cada uno:
+
+| Agente | Global que lee |
+|---|---|
+| Claude | `~/.claude/CLAUDE.md` |
+| Codex | `~/.codex/AGENTS.md` |
+| OpenCode | `~/.config/opencode/AGENTS.md`; si no existe, `~/.claude/CLAUDE.md` |
+| Grok | `~/.grok/AGENTS.md` y `~/.claude/CLAUDE.md` |
+| Amp | `~/.config/amp/AGENTS.md` y `~/.config/AGENTS.md` |
+
+- **Conectar** pone un enlace a tu `AGENTS.md` en la ruta de ese agente. Desde ahí lee cada cambio que guardes.
+- **Comparar** aparece si el agente ya tiene su propio archivo. Ves las diferencias y eliges cuál texto se queda; Kokumi guarda una copia del otro.
+- **Desconectar** quita el enlace y deja tu `AGENTS.md` en el repo. Si tu `CLAUDE.md` lo importa por esa ruta, primero te pide cambiar la línea.
+
+Si un enlace está roto o un agente lee algo distinto a tu `AGENTS.md`, **Agentes** muestra un triángulo de aviso en la barra lateral. No estar conectado no cuenta como aviso.
+
+Kokumi reconoce a un agente por su carpeta de configuración, así que uno que desinstalaste puede seguir en la lista. No revisa su sesión ni su cuenta.
 
 En el chat de un global, Claude también puede leer tu otro global y los repos que ves en Kokumi. Si necesitas que haga más, está el [acceso completo](#acceso-completo).
 
@@ -91,7 +116,7 @@ Al reabrir un chat o una auditoría empieza otro proceso de Claude, que recibe t
 - **Secretos.** No abre archivos cuyo nombre indica secretos (`.env`, llaves, `*secret*`, `*credential*` y otros), pero ninguna lista de nombres es completa: si un secreto está en un archivo común, podría leerlo.
 - **Qué queda guardado.** El historial vive solo en tu Mac, sin cifrar, y eliminar un chat o una auditoría lo borra del archivo. Claude Code no guarda copia de estas sesiones. Cada archivo tiene su proceso, que se cierra tras 10 minutos sin uso o al salir.
 - **Al publicar.** Kokumi arma el commit con los comandos internos de git y sube solo ese commit. Si el archivo cambió en GitHub mientras editabas, se detiene; también si `origin` lee de un repo y sube a otro. Respeta los hooks `pre-push` y la protección de ramas, aunque seas admin.
-- **Tus globales.** Antes de reemplazar algo, lo copia a `backups/`. Solo mueve esos dos archivos; credenciales, historial y ajustes no se tocan.
+- **Tus globales.** Antes de reemplazar algo, lo copia a `backups/`. Solo toca el archivo global de cada agente; credenciales, historial y ajustes no se tocan.
 
 ### Acceso completo
 
@@ -104,6 +129,7 @@ No existe en los chats de un repo: ahí, lo que alguien escribió en sus archivo
 ## Límites de esta versión
 
 - Solo `CLAUDE.md` y `AGENTS.md`.
+- **Agentes** no conoce carpetas cambiadas con `CODEX_HOME` o `GROK_HOME`, ni otros agentes.
 - El Markdown se ve como texto, sin vista previa.
 - Un repo sin remoto se guarda solo en disco.
 - Los chats, las auditorías y los cambios en lote solo usan Claude.

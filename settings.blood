@@ -134,7 +134,7 @@ fn chosen_folder(path: str) -> str needs { std.sys.Fs } fails { Oops } {
 /// something else would end up with the person's own instructions.
 fn check_globals_folder(t: Tools, now: str, dir: str) needs { std.sys.Fs } fails { Oops } {
     if same_file(now, dir) { return }
-    for p in places(t) { if resolves(p.live) && is_linked(p.live, "$now/${p.path}") { fail oops("Tus globales viven en ${to_home(t.home, now)}. Para cambiarlos de lugar, mueve esa carpeta en Finder y después elígela aquí.") } }
+    for p in agent_spots(t) { if resolves(p.live) && is_linked(p.live, "$now/${p.path}") { fail oops("Tus globales viven en ${to_home(t.home, now)}. Para cambiarlos de lugar, mueve esa carpeta en Finder y después elígela aquí.") } }
     if is_dir("$dir/.git") {
         if !is_globals_repo(dir) { fail oops("${to_home(t.home, dir)} es un repo de otra cosa: no tiene claude/CLAUDE.md ni codex/AGENTS.md. Elige tu repo de globales o una carpeta vacía.") }
     } else if !folder_is_empty(dir) { fail oops("${to_home(t.home, dir)} no está vacía. Elige una carpeta vacía o tu repo de globales.") }
