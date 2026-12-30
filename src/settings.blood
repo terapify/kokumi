@@ -16,6 +16,9 @@ pub struct Config {
     pub model: str = ""
     /// How much it thinks: one of `EFFORTS`, or empty.
     pub effort: str = ""
+    /// `false` from the first launch until the person says where their repos are. A file without this
+    /// key is from someone who already used Kokumi.
+    pub welcomed: bool = true
 }
 
 /// The models a person can pick, by the alias that always means the latest one.
@@ -62,6 +65,8 @@ pub enum Tweak {
     ApiKey { on: bool }
     Model { name: str }
     Effort { level: str }
+    /// The end of the introduction: every folder at once, so nothing is read before the person agrees.
+    Welcome { roots: Vec<str>, fetch: bool }
 }
 
 pub fn config_path(t: Tools) -> str { "${t.support}/config.json" }
@@ -108,6 +113,25 @@ pub fn read_config(t: Tools) -> Config needs { std.sys.Fs } fails { Oops } {
 /// Where people keep their repos, when they have not said.
 fn usual_roots(t: Tools) -> Vec<str> needs { std.sys.Fs } {
     [ "${t.home}/$dir" for dir in ["Developer", "Projects", "Code", "src", "Documents"] if is_dir("${t.home}/$dir")]
+}
+
+/// The folders the introduction offers: those already chosen, if any, and the usual ones. It only checks that they exist: listing Documents is what
+/// makes macOS ask for permission, so that one starts out.
+pub fn welcome_places(t: Tools) -> Vec<WelcomePlace> needs { std.sys.Fs } fails { Oops } {
+    let had = [from_home(t, p) for p in raw_config(t)?.roots]
+    let out = [WelcomePlace { path: p.clone(), on: true } for p in had]
+    for p in usual_roots(t) { if !had.contains(p) { out.push(WelcomePlace { path: p.clone(), on: had.is_empty() && p != "${t.home}/Documents" }) } }
+    out
+}
+
+/// Whether Kokumi never opened here. The window has left its number since the first version, so this
+/// has to be asked before it does.
+pub fn is_first_time(t: Tools) -> bool needs { std.sys.Fs } { !exists(pid_path(t)) && !exists(config_path(t)) }
+
+/// Leaves a note that the introduction is pending, so closing the window halfway brings it back.
+pub fn start_welcome(t: Tools) needs { std.sys.Fs } fails { Oops } {
+    let c = Config { welcomed: false }
+    save_file(config_path(t), "${std.json.encode_pretty(with_config(t, "{}", c)?)}\n")?
 }
 
 /// A path as people write it, with `~/` for the home folder.
@@ -170,6 +194,13 @@ pub fn tweak_config(t: Tools, tw: Tweak) -> Config needs { std.sys.Fs } fails { 
         .ApiKey { on } => c.audit_with_api_key = on
         .Model { name } => c.model = name.clone()
         .Effort { level } => c.effort = level.clone()
+        .Welcome { roots, fetch } => {
+            c.roots = []
+            for p in roots { c.roots.push(to_home(t.home, from_home(t, chosen_folder(p)?))) }
+            if c.roots.is_empty() { fail oops("Elige al menos una carpeta.") }
+            c.fetch = fetch
+            c.welcomed = true
+        }
     }
     save_file(config_path(t), "${std.json.encode_pretty(with_config(t, text, c)?)}\n")?
     read_config(t)?

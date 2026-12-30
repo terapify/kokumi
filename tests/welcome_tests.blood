@@ -1,0 +1,89 @@
+/// The introduction of the first launch: nothing is read before the person agrees.
+namespace kokumi
+
+fn welcomed(at: Target) -> State {
+    let s = State { at: at.clone(), home: "/h" }
+    s.start_welcome([WelcomePlace { path: "/h/Developer", on: true }, WelcomePlace { path: "/h/Documents", on: false }])
+    s
+}
+
+test "nothing looks for repos during the introduction, whatever the person presses" {
+    let s = welcomed(Target {})
+    s.on(.Refresh)
+    s.on(.Focused { on: true })
+    s.on(.OpenSettings)
+    s.on(.Set { tweak: .AddRoot { path: "/x" } })
+    s.scan(false)
+    assert s.jobs.is_empty() && s.tweaks.is_empty() && !s.scanning && s.page is .File
+}
+
+test "the introduction ends with one change that has only the marked folders" {
+    let s = welcomed(Target {})
+    // Only from the last step.
+    s.on(.EndWelcome)
+    assert s.tweaks.is_empty()
+    s.on(.Step { to: 9 })
+    assert s.welcome.step == WELCOME_END
+    s.on(.AddPlace { path: "/otra" })
+    s.on(.AddPlace { path: "/otra" })
+    s.on(.WelcomeFetch)
+    s.on(.EndWelcome)
+    s.on(.EndWelcome)
+    assert s.tweaks == [.Welcome { roots: ["/h/Developer", "/otra"], fetch: false }]
+    // It stays until the window has written it.
+    assert s.welcome.on
+}
+
+test "the introduction needs a folder and git" {
+    let s = welcomed(Target {})
+    s.on(.Step { to: WELCOME_END })
+    s.on(.PickPlace { ix: 0 })
+    s.on(.EndWelcome)
+    assert s.tweaks.is_empty()
+    s.on(.PickPlace { ix: 0 })
+    s.welcome.has_git = false
+    s.on(.EndWelcome)
+    assert s.tweaks.is_empty()
+    s.welcome.has_git = true
+    s.on(.EndWelcome)
+    assert s.tweaks.len() == 1
+}
+
+test "a file asked for from the terminal waits, and its repo is among the folders" {
+    let known = welcomed(at("/h/Developer/web", "CLAUDE.md"))
+    assert known.welcome.roots() == ["/h/Developer"]
+    let s = welcomed(at("/lejos/app", "CLAUDE.md"))
+    assert s.welcome.roots() == ["/h/Developer", "/lejos/app"]
+    s.on(.Go { at: at("/h/Documents/web", "AGENTS.md") })
+    assert s.welcome.on && s.at == at("/h/Documents/web", "AGENTS.md")
+    assert s.welcome.roots().contains("/h/Documents/web")
+}
+
+test "only a Mac where Kokumi never opened is a first launch, and leaving halfway brings it back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let t = Tools { support: "$home/support", path: "/usr/bin:/bin", home: home.clone() }
+        for dir in ["support", "Developer", "Documents"] { std.sys.Fs.make_dir_all("$home/$dir")? }
+        assert is_first_time(t)
+        // Someone who only looked around before has no settings, but has this.
+        save_file(pid_path(t), "1")?
+        assert !is_first_time(t) && read_config(t)?.welcomed
+        discard(pid_path(t))
+
+        start_welcome(t)?
+        assert !is_first_time(t) && !read_config(t)?.welcomed
+        assert welcome_places(t)? == [WelcomePlace { path: "$home/Developer", on: true }, WelcomePlace { path: "$home/Documents", on: false }]
+
+        // A folder that is gone writes nothing.
+        assert (try tweak_config(t, .Welcome { roots: ["$home/Developer", "$home/nada"], fetch: false })).is_err()
+        assert (try tweak_config(t, .Welcome { roots: [], fetch: false })).is_err()
+        assert !read_config(t)?.welcomed
+        let c = tweak_config(t, .Welcome { roots: ["$home/Developer"], fetch: false })?
+        assert c.welcomed && !c.fetch && c.roots == ["$home/Developer"]
+        // Asking for it again starts from what the person chose.
+        assert welcome_places(t)? == [WelcomePlace { path: "$home/Developer", on: true }, WelcomePlace { path: "$home/Documents", on: false }]
+        assert (read_file(config_path(t)) ?? "").contains("\"~/Developer\"")
+    }
+}

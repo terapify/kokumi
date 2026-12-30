@@ -13,6 +13,122 @@ fn page(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
     v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { top: 2.0, bottom: 28.0, left: 28.0, right: 28.0 } }) { mut v => body(mut v) }
 }
 
+// The introduction
+
+/// The first launch: two examples of what Kokumi does, and where to look for repos.
+fn welcome_page(s: State, k: Look, mut v: ui.View<Msg>) {
+    let w = s.welcome
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        // Always the same size, so the buttons stay in their place from one step to the next.
+        v.col("in", ui.Box { w: .Fixed(560.0), h: .Fixed(470.0), gap: 8.0 }) { mut v =>
+            match w.step {
+                0 => {
+                    page_title(mut v, k, "Lo que leen tus agentes", "Kokumi junta los CLAUDE.md y AGENTS.md de tus repos y tus globales. Te dice qué lee cada agente y qué conviene revisar.")
+                    v.spacer("gap", .Fill, .Fixed(10.0))
+                    welcome_repos(k, mut v)
+                }
+                1 => {
+                    page_title(mut v, k, "Claude propone, tú guardas", "Edita a mano o pide una auditoría y revisa los cambios como diff. Publicas por PR, sin tocar tu carpeta de trabajo ni tu rama.")
+                    v.spacer("gap", .Fill, .Fixed(10.0))
+                    welcome_diff(k, mut v)
+                }
+                _ => welcome_places_step(s, k, mut v)
+            }
+            v.spacer("push", .Fill, .Fill)
+            v.row("foot", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 10.0 }) { mut v =>
+                one_line(mut v, "n", "${w.step + 1} de ${WELCOME_END + 1}", 12.5, ui.FACE_REGULAR, k.muted)
+                if w.step > 0 { button(mut v, k, "back", "Atrás", .Quiet, .Step { to: w.step - 1 }) }
+                if w.step < WELCOME_END { button(mut v, k, "next", "Continuar", .Main, .Step { to: w.step + 1 }) }
+                else if w.roots().is_empty() || !w.has_git { idle_button(mut v, k, "end", "Buscar repos") }
+                else { button(mut v, k, "end", "Buscar repos", .Main, .EndWelcome) }
+            }
+        }
+    }
+    v.key(.Enter, ui.Mods {}, if w.step < WELCOME_END { .Step { to: w.step + 1 } } else { .EndWelcome })
+}
+
+/// Two made-up repos, drawn like the ones in the overview: in one the files disagree.
+fn welcome_repos(k: Look, mut v: ui.View<Msg>) {
+    card(mut v, k, "good") { mut v =>
+        words(mut v, "name", "api-pagos", 14.5, ui.FACE_SEMIBOLD, k.text)
+        v.row("file", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+            one_line(mut v, "path", "AGENTS.md", 12.5, ui.FACE_MONO, k.text)
+            chip(mut v, "who", "Claude y Codex lo leen", k.sky)
+        }
+    }
+    card(mut v, k, "repo") { mut v =>
+        words(mut v, "name", "tienda", 14.5, ui.FACE_SEMIBOLD, k.text)
+        for f in ["CLAUDE.md", "AGENTS.md"] {
+            v.row(f, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+                one_line(mut v, "path", f, 12.5, ui.FACE_MONO, k.text)
+                if f == "CLAUDE.md" { chip(mut v, "who", "Claude lo lee", k.lavender) } else { chip(mut v, "who", "Codex lo lee", k.sky) }
+            }
+        }
+        rule(mut v, k, "r")
+        v.row("warn", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.system_symbol("i", "exclamationmark.triangle.fill", 16.0, 12.0, ui.FACE_REGULAR, ui.IconTint.Color { color: k.warn })
+            v.decorative()
+            words(mut v, "t", "Tus agentes leen cosas distintas", 13.0, ui.FACE_REGULAR, k.text)
+        }
+    }
+}
+
+/// A made-up audit: what it found, and the change as a real diff.
+fn welcome_diff(k: Look, mut v: ui.View<Msg>) {
+    card(mut v, k, "found") { mut v =>
+        for f in [("Falta decir con qué comando se prueba", "\"Corre las pruebas\" deja que cada agente adivine."), ("Una regla no cambia nada", "\"Código limpio\" no dice qué hacer distinto.")] {
+            v.row(f.0, ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+                v.col("d", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 6.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v => dot(mut v, "dot", k.warn) }
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    words(mut v, "t", f.0, 13.0, ui.FACE_MEDIUM, k.text)
+                    words(mut v, "h", f.1, 12.5, ui.FACE_REGULAR, k.muted)
+                }
+            }
+        }
+    }
+    card(mut v, k, "diff") { mut v =>
+        words(mut v, "name", "tienda / CLAUDE.md", 12.5, ui.FACE_MONO, k.muted)
+        v.col("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            rows_of([
+                Row { kind: .Same, a: 7, b: 7, text: "- Usa pnpm." }
+                Row { kind: .Removed, a: 8, text: "- Corre las pruebas." }
+                Row { kind: .Added, b: 8, text: "- Corre `pnpm test` antes de cada commit." }
+                Row { kind: .Removed, a: 9, text: "- Escribe código limpio y de buena calidad." }
+            ], k, mut v)
+        }
+    }
+}
+
+fn welcome_places_step(s: State, k: Look, mut v: ui.View<Msg>) {
+    let w = s.welcome
+    page_title(mut v, k, "¿Dónde están tus repos?", "Kokumi busca en estas carpetas, hasta tres niveles. Puedes cambiarlas después en Ajustes.")
+    if w.places.is_empty() { words(mut v, "none", "No encontré las carpetas de siempre. Agrega la carpeta donde guardas tus repos.", 13.0, ui.FACE_REGULAR, k.text) }
+    v.scroll("places", ui.Box { w: .Fill, h: .Fixed(std.num.min<f32>(184.0, w.places.len().to_f32() * 46.0)), gap: 0.0 }) { mut v =>
+        for i in 0..w.places.len() {
+            let p = w.places[i]
+            let name = to_home(s.home, p.path)
+            v.row(p.path, ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, gap: 10.0 }) { mut v =>
+                v.system_symbol("i", "folder", 18.0, 14.0, ui.FACE_REGULAR, ui.IconTint.Color { color: if p.on { k.accent } else { k.muted } })
+                v.decorative()
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    one_line(mut v, "p", name, 12.5, ui.FACE_MONO, k.text)
+                    if name == "~/Documents" { one_line(mut v, "h", "macOS puede pedirte permiso para leerla.", 12.0, ui.FACE_REGULAR, k.muted) }
+                }
+                toggle(mut v, k, "on", "Buscar en $name", p.on, .PickPlace { ix: i })
+            }
+        }
+    }
+    v.row("add", ui.Box { w: .Fill, h: .Hug }) { mut v => button(mut v, k, "b", "Agregar carpeta…", .Plain, .AskFolder { globals: false }) }
+    rule(mut v, k, "r")
+    setting(mut v, k, "fetch", "Consultar GitHub automáticamente", "Al abrir y cada 15 minutos.") { mut v =>
+        toggle(mut v, k, "on", "Consultar GitHub automáticamente", w.fetch, .WelcomeFetch)
+    }
+    if !s.config_error.is_empty() { words(mut v, "err", s.config_error, 12.5, ui.FACE_REGULAR, k.bad) }
+    else if !w.has_git { words(mut v, "git", NO_GIT, 12.5, ui.FACE_REGULAR, k.bad) }
+    else if w.roots().is_empty() { words(mut v, "pick", "Elige al menos una carpeta.", 12.5, ui.FACE_REGULAR, k.muted) }
+    if !w.has_claude { words(mut v, "claude", "No encontré Claude Code. Sin él puedes editar y publicar, pero no hay chats, auditorías ni cambios en lote.", 12.5, ui.FACE_REGULAR, k.muted) }
+}
+
 // Settings
 
 fn section(mut v: ui.View<Msg>, k: Look, key: str, title: str) {

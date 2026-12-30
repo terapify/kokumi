@@ -109,11 +109,18 @@ pub fn run_window(at: Target, tab: Tab) -> u8 needs { ui.WindowHost, Native, std
     } catch { e => { std.sys.Stdio.eprintln("No pude usar ${t.support}: ${io_message(e)}"); return 1 } }
     let .Some(held) = move lock else { return hand_over(t, at) }
     defer std.sys.Fs.Lock.release(move held)
+    let first = is_first_time(t)
     try { save_file(pid_path(t), "${std.sys.Process.pid()}")? } catch { Oops { message } => std.sys.Stdio.eprintln(message) }
     let me = std.sys.Process.self_path() ?? ""
     let s = State { at: at.clone(), tab, dark: Native.dark() == 1, home: t.home.clone() }
     load_kept(t, mut s)
+    if first { try { start_welcome(t)? } catch { Oops { message } => std.sys.Stdio.eprintln(message) } }
     reread_config(t, mut s)
+    if first || s.config_error.is_empty() && !s.config.welcomed {
+        s.start_welcome(try { welcome_places(t)? } catch { Oops { .. } => [] })
+        s.welcome.fetch = s.config.fetch
+        check_tools(mut s)
+    }
     if !s.config_error.is_empty() { s.scan_error = s.config_error.clone() }
     // Only when there is one: the file appears with the first audit.
     if exists(history_path(t)) { take_notes(t, mut s, true) }
@@ -170,10 +177,14 @@ pub fn run_window(at: Target, tab: Tab) -> u8 needs { ui.WindowHost, Native, std
         if s.ask_folder is .Some(globals) {
             s.ask_folder = .None
             let path = choose_folder(if globals { dir_name(s.config.globals) } else { t.home.clone() })
-            if !path.is_empty() { s.on(.Set { tweak: if globals { .Globals { path } } else { .AddRoot { path } } }) }
+            if !path.is_empty() && s.welcome.on { s.on(.AddPlace { path }) }
+            else if !path.is_empty() { s.on(.Set { tweak: if globals { .Globals { path } } else { .AddRoot { path } } }) }
             r.invalidate_all()
         }
-        if s.reread { reread_config(t, mut s); r.invalidate_all() }
+        if s.reread {
+            if s.welcome.on { s.reread = false; check_tools(mut s) } else { reread_config(t, mut s) }
+            r.invalidate_all()
+        }
         if !s.tweaks.is_empty() { take_tweaks(t, mut s); r.invalidate_all() }
         for job in std.mem.take(mut s.jobs) {
             try { running.push_linear(Running { work: job.work.clone(), child: start(me, job)?, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }) } catch {
@@ -247,10 +258,18 @@ fn take_tweaks(t: Tools, mut s: State) needs { std.sys.Fs } {
         // The others do not change what a scan finds. Repos that were not in the list may be old.
         match tw {
             .Fetch { .. } | .ApiKey { .. } | .Model { .. } | .Effort { .. } => ()
+            .Welcome { .. } => { s.welcome.on = false; s.look_again(false) }
             .AddRoot { .. } | .Hide { on: false, .. } => s.look_again(s.auto_fetch)
             _ => s.look_again(false)
         }
     }
+}
+
+/// Says in the introduction which programs are here by now.
+fn check_tools(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t = Tools.find()
+    s.welcome.has_git = t.has_git()
+    s.welcome.has_claude = !t.claude.is_empty()
 }
 
 /// Brings the settings on screen up to date with the file, which the person may have edited.

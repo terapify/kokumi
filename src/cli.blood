@@ -2,6 +2,8 @@
 /// error and exits 1. The window runs them as child processes, so a slow fetch never freezes it.
 namespace kokumi
 
+pub const NO_GIT: str = "No encontré git. Instálalo con: xcode-select --install"
+
 /// Repos read at the same time.
 priv const SCAN_WIDTH: u64 = 6
 
@@ -94,9 +96,9 @@ fn save_and_tell(t: Tools, c: Config, req: SaveRequest) -> Said needs { std.sys.
 /// Runs one command and returns the JSON it prints.
 pub fn run_command(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let t = Tools.find()
-    if t.git.is_empty() { fail oops("No encontré git. Instálalo con: xcode-select --install") }
-    let c = read_config(t)?
     let name = args[0].clone()
+    if t.git.is_empty() || name == "scan" && !t.has_git() { fail oops(NO_GIT) }
+    let c = read_config(t)?
     if name == "scan" { return std.json.encode(scan_all(t, c, args.contains("--fetch"))?) }
     if name == "repo" && args.len() > 1 { return std.json.encode(scan_repo(t, args[1], args.contains("--fetch"))) }
     if name == "protection" && args.len() > 2 { return std.json.encode(protection(t, args[1], args[2])) }

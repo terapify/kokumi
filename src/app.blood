@@ -40,6 +40,25 @@ pub enum Column { Side, Talk }
 @derive(std.Json, Eq)
 pub struct Kept { pub drafts: Vec<Draft> = [], pub pulls: Vec<Pull> = [], pub panes: Panes = Panes {} }
 
+/// A folder in the introduction, and whether Kokumi will look for repos there.
+@derive(Eq)
+pub struct WelcomePlace { pub path: str, pub on: bool }
+
+/// The introduction of the first launch. Nothing is written until the person ends it.
+pub struct Welcome {
+    /// While it is on screen Kokumi does not read any repo.
+    pub on: bool = false
+    pub step: u64 = 0
+    pub places: Vec<WelcomePlace> = []
+    pub fetch: bool = true
+    /// The programs that were found.
+    pub has_git: bool = true
+    pub has_claude: bool = true
+}
+
+/// The last step, where the folders are.
+pub const WELCOME_END: u64 = 2
+
 /// What fills the window next to the sidebar. `File` is also the overview.
 @derive(Copy, Eq, Show)
 pub enum Page { File, Settings, History, Agents }
@@ -105,6 +124,14 @@ pub enum Work {
 pub struct Job { pub work: Work, pub args: Vec<str>, pub input: str = "" }
 
 pub enum Msg {
+    /// Goes to a step of the introduction.
+    Step { to: u64 }
+    /// Includes a folder of the introduction, or leaves it out.
+    PickPlace { ix: u64 }
+    /// A folder the person chose during the introduction.
+    AddPlace { path: str }
+    WelcomeFetch
+    EndWelcome
     Go { at: Target }
     Show { tab: Tab }
     OpenSettings
@@ -211,6 +238,7 @@ pub struct State {
     pub compared: Option<Compared> = .None
     pub snap: Snapshot = Snapshot {}
     pub loaded: bool = false
+    pub welcome: Welcome = Welcome {}
     pub scanning: bool = false
     /// Counts what Kokumi wrote. A scan that started before the last write shows an older world.
     pub turn: u64 = 0
@@ -425,7 +453,7 @@ fn State.short(s: State, text: str) -> str { if s.home.is_empty() { text.clone()
 
 /// Asks for a new scan unless one is already on its way.
 pub fn State.scan(mut s: State, fetch: bool) {
-    if s.scanning { return }
+    if s.scanning || s.welcome.on { return }
     s.scanning = true
     let args: Vec<str> = ["scan"]
     if fetch { args.push("--fetch") }
@@ -450,8 +478,53 @@ fn State.setup(mut s: State, move args: Vec<str>, text: str, steps: Vec<str>) {
     s.jobs.push(Job { work: .Setup, args })
 }
 
+/// The folders marked in the introduction.
+pub fn Welcome.roots(w: Welcome) -> Vec<str> { [p.path.clone() for p in w.places if p.on] }
+
+/// Adds a folder to the introduction, or marks it if it was there.
+fn Welcome.add(mut w: Welcome, path: str) {
+    if (w.places.find_index { p => p.path == path }) is .Some(i) { w.places[i].on = true } else { w.places.push(WelcomePlace { path: path.clone(), on: true }) }
+}
+
+/// Starts the introduction. A repo that `kokumi open` asked for is among the folders.
+pub fn State.start_welcome(mut s: State, places: Vec<WelcomePlace>) {
+    s.welcome = Welcome { on: true, places: places.clone() }
+    s.welcome_repo()
+}
+
+/// Makes sure the introduction looks where the file on screen is, or it could not be opened later.
+fn State.welcome_repo(mut s: State) {
+    let root = s.at.root.clone()
+    if !root.starts_with("/") { return }
+    for p in s.welcome.roots() { if root == p || root.starts_with("$p/") { return } }
+    s.welcome.add(root)
+}
+
+/// What a click does during the introduction. Everything else waits, the shortcuts included.
+fn State.on_welcome(mut s: State, move msg: Msg) {
+    match move msg {
+        .Step { to } => { s.welcome.step = std.num.min(to, WELCOME_END); s.config_error = "" }
+        .PickPlace { ix } => if ix < s.welcome.places.len() { s.welcome.places[ix].on = !s.welcome.places[ix].on; s.config_error = "" }
+        .AddPlace { path } => { s.welcome.add(path); s.config_error = "" }
+        .WelcomeFetch => s.welcome.fetch = !s.welcome.fetch
+        .AskFolder { globals: false } => s.ask_folder = .Some(false)
+        .EndWelcome => {
+            let roots = s.welcome.roots()
+            if s.welcome.step != WELCOME_END || roots.is_empty() || !s.welcome.has_git || !s.tweaks.is_empty() { return }
+            s.config_error = ""
+            s.tweaks.push(.Welcome { roots, fetch: s.welcome.fetch })
+        }
+        // The person may come back from installing git.
+        .Focused { on: true } => s.reread = true
+        // Another launch asked for a file: it opens at the end.
+        .Go { at } => { s.at = at.clone(); s.welcome_repo() }
+        _ => ()
+    }
+}
+
 /// Applies one message. The window has already put the editor's text in the state for `Edited`.
 pub fn State.on(mut s: State, move msg: Msg) {
+    if s.welcome.on { s.on_welcome(move msg); return }
     // Whatever else the person does closes the list. What the window sends on its own does not.
     if !(s.menu is .None || msg is .Set { .. } || msg is .Toggle { .. } || msg is .Tick || msg is .Edited || msg is .Focused { .. } || msg is .Refresh) { s.menu = .None }
     match move msg {
@@ -519,7 +592,7 @@ pub fn State.on(mut s: State, move msg: Msg) {
             if end { s.dirty = true }
         }
         .Pick { compare } => s.compare = compare
-        .Edited | .Tick | .FocusTitle => ()
+        .Edited | .Tick | .FocusTitle | .Step { .. } | .PickPlace { .. } | .AddPlace { .. } | .WelcomeFetch | .EndWelcome => ()
         .Command => s.main_action()
         .Refresh => s.scan(true)
         .Focused { on } => if on && s.loaded { s.scan(false) }
