@@ -11,10 +11,12 @@ cd "${0:h}/.."
 team=C3R388JXYS
 profile=${KOKUMI_NOTARY:-kokumi}
 export KOKUMI_SIGN=${KOKUMI_SIGN:-Developer ID Application: Terapify Network SAPI de CV ($team)}
+export KOKUMI_RELEASE=1
 app=build/Kokumi.app
 
 [[ -z $(git status --porcelain) ]] || { echo "Hay cambios sin commit. El release tiene que salir de un commit." >&2; exit 1; }
-if pgrep -f "$PWD/$app/Contents/MacOS" > /dev/null; then echo "Cierra $PWD/$app antes de reemplazarla." >&2; exit 1; fi
+# By the file and not by its name: it may have been opened with another path.
+if lsof -t "$app/Contents/MacOS/kokumi" > /dev/null 2>&1; then echo "Cierra $PWD/$app antes de reemplazarla." >&2; exit 1; fi
 
 macos/build-app.sh
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")

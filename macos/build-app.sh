@@ -29,9 +29,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSDesktopFolderUsageDescription</key><string>Kokumi lee los CLAUDE.md y AGENTS.md de los repos que tengas en el Escritorio.</string>
 </dict></plist>
 PLIST
-# Notarizing needs the time from Apple, and only that certificate is for notarizing.
+# Notarizing needs the time from Apple. `release.sh` asks for it; the rest works without internet.
 stamp=--timestamp=none
-[[ ${KOKUMI_SIGN:-} == "Developer ID"* ]] && stamp=--timestamp
+[[ -n ${KOKUMI_RELEASE:-} ]] && stamp=--timestamp
 codesign --force --options runtime $stamp --sign "${KOKUMI_SIGN:--}" "$app"
 codesign --verify --strict "$app"
 echo "Listo: $PWD/$app"
