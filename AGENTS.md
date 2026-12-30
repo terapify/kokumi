@@ -27,6 +27,8 @@ Antes de dar algo por terminado, corre `check` y `test`.
 
 ## Cómo está armado
 
+El código en Blood vive en `src/` y las pruebas en `tests/`; en la raíz solo queda `package.blood`.
+
 - `app.blood` guarda el estado y dice qué cambia con cada clic. No toca el disco, procesos ni el editor nativo: deja trabajos en `jobs`.
 - `window.blood` corre esos trabajos y todo lo que tiene efectos. Los lentos son otra copia del mismo programa (`cli.blood`), para no congelar la ventana.
 - `view.blood` y `pages.blood` dibujan a partir del estado.
