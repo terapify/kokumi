@@ -91,6 +91,38 @@ test "Claude reads AGENTS.md only without a CLAUDE.md, or through an import or a
     assert check_repo(both).is_empty()
 }
 
+/// The ids of the agents that read `path` in a repo.
+fn repo_agents(r: Repo, path: str) -> str {
+    let .Some(d) = r.doc(path) else { return "?" }
+    let all: Vec<str> = ["claude", "codex", "opencode", "grok", "amp", "antigravity"]
+    std.text.join([id.clone() for id in all if repo_reads(id, r, d)], " ")
+}
+
+test "each agent takes CLAUDE.md or AGENTS.md from a repo by its own defaults" {
+    let agents = Doc { path: "AGENTS.md", oid: "1", text: "uno" }
+    let claude = Doc { path: "CLAUDE.md", oid: "2", text: "dos" }
+    let r = Repo { root: "/r", name: "r", has_remote: true, docs: [agents.clone()] }
+    assert repo_agents(r, "AGENTS.md") == "claude codex opencode grok amp antigravity"
+    r.docs = [claude.clone()]
+    assert repo_agents(r, "CLAUDE.md") == "claude opencode grok amp"
+    r.docs = [agents.clone(), claude.clone()]
+    assert repo_agents(r, "AGENTS.md") == "codex opencode grok amp antigravity"
+    assert repo_agents(r, "CLAUDE.md") == "claude grok"
+    // Only an AGENTS.md in the same folder hides a CLAUDE.md, and only once the branch has it.
+    r.docs.push(Doc { path: "web/CLAUDE.md", oid: "3", text: "web" })
+    assert repo_agents(r, "web/CLAUDE.md") == "claude opencode grok amp"
+    r.docs[0].oid = ""
+    assert repo_agents(r, "CLAUDE.md") == "claude opencode grok amp"
+    // Both names for one file.
+    r.docs[0].oid = "1"
+    r.docs[0].link = "CLAUDE.md"
+    assert repo_agents(r, "CLAUDE.md") == "claude codex opencode grok amp antigravity"
+    r.docs = [Doc { path: ".claude/CLAUDE.md", oid: "4", text: "x" }]
+    assert repo_agents(r, ".claude/CLAUDE.md") == "claude grok"
+    r.docs = [Doc { path: ".claude/AGENTS.md", oid: "5", text: "x" }]
+    assert repo_agents(r, ".claude/AGENTS.md") == "claude"
+}
+
 test "a scan reads the default branch and explains what is different on disk" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kokumi")?

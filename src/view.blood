@@ -352,7 +352,27 @@ fn short_live(g: GlobalDoc) -> str {
 fn global_readers(mut v: ui.View<Msg>, k: Look, g: Globals, path: str) {
     let names = [a.name.clone() for a in g.agents if a.reads(g, path)]
     if names.is_empty() { chip(mut v, "nobody", "Nadie lo lee", k.sun); return }
-    chip(mut v, "readers", if names.len() == 1 { "${names[0]} lo lee" } else { "${listed(names)} lo leen" }, if path == SHARED { k.sky } else { k.lavender })
+    chip(mut v, "readers", who_reads(g, names), if path == SHARED { k.sky } else { k.lavender })
+}
+
+/// The agents on this Mac that read a file of a repo, in one label.
+fn repo_readers(mut v: ui.View<Msg>, k: Look, g: Globals, r: Repo, d: Doc) {
+    if g.agents.is_empty() { return }
+    let names = [a.name.clone() for a in g.agents if repo_reads(a.id, r, d)]
+    // Someone else's agent may still read it.
+    if names.is_empty() { chip(mut v, "nobody", "Tus agentes no lo leen", k.sun); return }
+    chip(mut v, "readers", who_reads(g, names), if base_name(d.path) == "AGENTS.md" { k.sky } else { k.lavender })
+}
+
+/// `names` are the agents of `g` that read a file. With many, it is shorter to say who does not.
+fn who_reads(g: Globals, names: Vec<str>) -> str {
+    if names.len() == 1 { return "${names[0]} lo lee" }
+    if names.len() >= 3 {
+        let rest = [a.name.clone() for a in g.agents if !names.contains(a.name)]
+        if rest.is_empty() { return "Todos lo leen" }
+        if rest.len() == 1 { return "Todos menos ${rest[0]} lo leen" }
+    }
+    "${listed(names)} lo leen"
 }
 
 fn repo_card(s: State, r: Repo, k: Look, mut v: ui.View<Msg>) {
@@ -363,22 +383,18 @@ fn repo_card(s: State, r: Repo, k: Look, mut v: ui.View<Msg>) {
         }
         for d in r.docs {
             let text = if d.oid.is_empty() { d.local.clone() } else { r.text_of(d) }
-            file_line(mut v, k, d.path, d.path, line_count(text), claude_reads(r, d), codex_reads(d), Target { root: r.root.clone(), path: d.path.clone() })
+            file_row(mut v, k, d.path, d.path, line_count(text), Target { root: r.root.clone(), path: d.path.clone() }) { mut v => repo_readers(mut v, k, s.snap.globals, r, d) }
         }
         notices(check_repo(r), k, mut v)
         if r.doc("CLAUDE.md") is .Some(c) {
             if r.doc("AGENTS.md").is_none() && s.changes(r.root).is_empty() && c.link.is_empty() && !c.oid.is_empty() && imports(c.text).is_empty() {
-                button(mut v, k, "unify", "Compartir con Codex", .Plain, .Unify { root: r.root.clone() })
+                button(mut v, k, "unify", "Compartir con todos", .Plain, .Unify { root: r.root.clone() })
             }
         }
     }
 }
 
 /// A file, its length, and who loads it.
-fn file_line(mut v: ui.View<Msg>, k: Look, key: str, label: str, lines: u64, claude: Reads, codex: Reads, at: Target) {
-    file_row(mut v, k, key, label, lines, at) { mut v => readers(mut v, k, claude, codex) }
-}
-
 fn file_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, lines: u64, at: Target, who: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { hover_bg: .Some(k.line), radius: 6.0 })
     v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
@@ -387,12 +403,6 @@ fn file_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, lines: u64, at: 
         who(mut v)
     }
     v.on_click(.Go { at: at.clone() })
-}
-
-fn readers(mut v: ui.View<Msg>, k: Look, claude: Reads, codex: Reads) {
-    if claude is .Yes { chip(mut v, "claude", "Claude lo lee", k.lavender) }
-    if codex is .Yes { chip(mut v, "codex", "Codex lo lee", k.sky) }
-    if claude is .No && codex is .No { chip(mut v, "nobody", "Nadie lo lee", k.sun) }
 }
 
 fn notices(list: Vec<Notice>, k: Look, mut v: ui.View<Msg>) {
@@ -420,7 +430,7 @@ fn file_pane(s: State, k: Look, mut v: ui.View<Msg>) {
             if at.root.is_empty() {
                 if at.path != GUIDE_PATH { global_readers(mut v, k, s.snap.globals, at.path) }
             } else if s.snap.repo(at.root) is .Some(r) {
-                if r.doc(at.path) is .Some(d) { readers(mut v, k, claude_reads(r, d), codex_reads(d)) }
+                if r.doc(at.path) is .Some(d) { repo_readers(mut v, k, s.snap.globals, r, d) }
             }
         }
         one_line(mut v, "where", where_of(s), 12.0, ui.FACE_REGULAR, k.muted)
