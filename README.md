@@ -8,7 +8,7 @@ El kokumi es el sabor que casi no se nota solo, pero le da cuerpo a los demás.
 
 ## Qué hace
 
-- **Muestra lo que de verdad leen tus agentes.** Parte de la rama principal de cada repo (`origin/main`, `master` o `prod`), no de cada copia en disco. Dice si cada archivo lo lee Claude o Codex, y avisa si los dos leen cosas distintas, si un archivo es muy largo o si tu disco tiene otra versión.
+- **Muestra lo que de verdad leen tus agentes.** Parte de la rama principal de cada repo (`origin/main`, `master` o `prod`), no de cada copia en disco. Dice cuáles de tus agentes leen cada archivo, y avisa si leen cosas distintas, si un archivo es muy largo o si tu disco tiene otra versión.
 - **Edita y publica por PR.** Escribes, revisas el diff y creas el PR sin tocar tu carpeta de trabajo, tu rama ni tu índice. Publicar directo solo aparece si la rama no está protegida.
 - **Comparte un solo `AGENTS.md` global.** Cada agente lo busca en una carpeta distinta. Kokumi te dice qué lee cada uno y lo conecta con un clic.
 - **Versiona los globales.** Mueve `~/.claude/CLAUDE.md` y `~/.codex/AGENTS.md` a un repo en tu Mac, que puede tener su copia privada en GitHub, y deja enlaces en su lugar. Si un programa rompe un enlace, lo detecta y te ofrece repararlo.
@@ -36,7 +36,7 @@ La firma por defecto solo sirve en tu Mac. La primera vez, macOS puede pedir per
 2. Revisa los cambios en **Diff**.
 3. **Crear PR…** abre el título y la descripción, y Claude los propone a partir del diff. Cuando termina puedes cambiarlos; si no pudo, los escribes tú. Si la rama no está protegida, ahí mismo puedes publicar directo. En los globales y en los repos sin remoto el botón es **Guardar**.
 
-Si tu disco tiene cambios que no están en la rama principal, Kokumi te ofrece pasarlos al borrador. Si un repo solo tiene `CLAUDE.md`, **Compartir con Codex** en el resumen prepara un `AGENTS.md` con ese texto y deja que `CLAUDE.md` lo importe.
+Si tu disco tiene cambios que no están en la rama principal, Kokumi te ofrece pasarlos al borrador. Si un repo solo tiene `CLAUDE.md`, **Compartir con todos** en el resumen prepara un `AGENTS.md` con ese texto y deja que `CLAUDE.md` lo importe.
 
 ### Chat y auditorías
 
@@ -85,6 +85,17 @@ No hay una ruta estándar para un `AGENTS.md` global. **Agentes** muestra los qu
 - **Conectar** pone un enlace a tu `AGENTS.md` en la ruta de ese agente. Desde ahí lee cada cambio que guardes.
 - **Comparar** aparece si el agente ya tiene su propio archivo. Ves las diferencias y eliges cuál texto se queda; Kokumi guarda una copia del otro.
 - **Desconectar** quita el enlace y deja tu `AGENTS.md` en el repo. Si tu `CLAUDE.md` lo importa por esa ruta, primero te pide cambiar la línea.
+
+Dentro de un repo, casi todos leen `AGENTS.md`. Cambia lo que hacen con `CLAUDE.md`:
+
+| Agente | Qué lee en un repo |
+|---|---|
+| Claude | `CLAUDE.md` y `.claude/CLAUDE.md`; `AGENTS.md` solo si no hay ninguno de los dos, o si `CLAUDE.md` lo importa |
+| Codex y Antigravity | Solo `AGENTS.md` |
+| OpenCode y Amp | `AGENTS.md`; `CLAUDE.md` solo en las carpetas sin `AGENTS.md` |
+| Grok | `AGENTS.md`, `CLAUDE.md` y `.claude/CLAUDE.md` |
+
+Es lo que hacen de fábrica: Kokumi no revisa si lo cambiaste en sus ajustes. En los archivos de cada repo solo nombra a los agentes que encontró en tu Mac.
 
 Si un enlace está roto o un agente lee algo distinto a tu `AGENTS.md`, **Agentes** muestra un triángulo de aviso en la barra lateral. No estar conectado no cuenta como aviso.
 
