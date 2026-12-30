@@ -17,16 +17,15 @@ El kokumi es el sabor que casi no se nota solo, pero le da cuerpo a los demás.
 
 ## Instalar
 
-Necesitas macOS 15 o posterior, `git`, las herramientas de Xcode y [Blood](https://blood-lang.org) 0.0.26. Son opcionales:
+1. Descarga `Kokumi-….zip` de la [última versión](https://github.com/terapify/kokumi/releases/latest).
+2. Descomprímelo y pasa **Kokumi** a Aplicaciones.
+
+Necesitas macOS 15 o posterior, un Mac con chip de Apple y `git`. Si no tienes `git`, instálalo con `xcode-select --install`. Son opcionales:
 
 - `gh`: sin él, Kokumi sube la rama y abre GitHub en el navegador.
 - `claude`: sin él, no hay chats, auditorías ni cambios en lote.
 
-```sh
-macos/build-app.sh      # crea build/Kokumi.app
-```
-
-La firma por defecto solo sirve en tu Mac. La primera vez, macOS puede pedir permiso para leer Documentos o el Escritorio si tienes repos ahí, y con esa firma lo vuelve a pedir cada vez que recompilas. Para firmar con tu certificado: `KOKUMI_SIGN="Apple Development: …" macos/build-app.sh`.
+La primera vez, macOS puede pedir permiso para leer Documentos o el Escritorio si tienes repos ahí. Kokumi no se actualiza sola: para tener la versión nueva, descárgala otra vez.
 
 ## Cómo se usa
 
@@ -206,5 +205,9 @@ El programa de la app, `build/Kokumi.app/Contents/MacOS/kokumi`, también respon
 blood check && blood test && blood lint
 blood build --dev && ./kokumi
 ```
+
+Necesitas las herramientas de Xcode y [Blood](https://blood-lang.org) 0.0.26. `macos/build-app.sh` crea `build/Kokumi.app` con una firma que solo sirve en tu Mac: macOS vuelve a pedir los permisos cada vez que recompilas. Para firmar con tu certificado: `KOKUMI_SIGN="Apple Development: …" macos/build-app.sh`.
+
+Para una versión nueva, cambia `version` en `package.blood`, haz el commit y corre `macos/release.sh`. Firma la app como Terapify, la notariza con Apple y deja el `.zip` en `build/`; no publica nada.
 
 `KOKUMI_HOME` cambia el home que usa la app; las pruebas lo usan para no tocar tus archivos. El editor de texto es un `NSTextView` (`native/editor.m`) porque Blood 0.0.26 todavía no edita texto de varias líneas. Blood es pre-alfa: fija la versión.

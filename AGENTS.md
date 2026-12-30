@@ -12,6 +12,7 @@ blood test                     # todas las pruebas; -k TEXTO corre solo algunas
 blood lint                     # hoy solo da avisos; no agregues errores
 blood build --dev              # crea ./kokumi
 macos/build-app.sh             # crea y firma build/Kokumi.app
+macos/release.sh               # firma, notariza con Apple y crea el .zip; solo si te lo piden
 ```
 
 Antes de dar algo por terminado, corre `check` y `test`.
