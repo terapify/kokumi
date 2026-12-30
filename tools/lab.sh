@@ -6,6 +6,7 @@
 #   tools/lab.sh "wait:500|click:60,404|shot:/tmp/a.png"
 #                                     replays the steps in tools/drive.m and closes it
 #   tools/lab.sh --new ["steps"]      starts again from a fresh home
+#   tools/lab.sh --welcome ["steps"]  the same, as the first launch: with the introduction
 #
 # KOKUMI_LAB  the lab folder                  KOKUMI_BIN     another binary, not signed with the hardened runtime
 # LAB_SECONDS stops a replay that hangs (25)  LAB_DELAY      seconds between words of the stand-in Claude
@@ -133,7 +134,12 @@ X
 )
 
 [[ -x $bin ]] || { echo "Falta $bin. Créalo con: blood build --dev" >&2; exit 1; }
-if [[ ${1:-} == --new ]]; then shift; make_lab; elif [[ ! -e $lab/.kokumi-lab ]]; then make_lab; fi
+if [[ ${1:-} == --new ]]; then shift; make_lab
+elif [[ ${1:-} == --welcome ]]; then
+    shift; make_lab
+    rm "$lab/home/Library/Application Support/Kokumi/config.json"
+    mkdir "$lab/home/Projects" "$lab/home/Documents"
+elif [[ ! -e $lab/.kokumi-lab ]]; then make_lab; fi
 
 export KOKUMI_HOME="$lab/home" PATH="$lab/bin:$PATH"
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN

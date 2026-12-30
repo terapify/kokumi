@@ -144,6 +144,7 @@ pub fn editor_top(s: State) -> Option<f32> {
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let k = Look.of(s.dark)
     let root = v.style(ui.Style { bg: .Some(k.bg) })
+    if s.welcome.on { v.stack("app", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v => welcome_page(s, k, mut v) }; return }
     v.stack("app", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if !s.panes.hidden { sidebar(s, k, mut v) }
@@ -290,7 +291,11 @@ fn overview(s: State, k: Look, mut v: ui.View<Msg>) {
     v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { top: 2.0, bottom: 28.0, left: 28.0, right: 28.0 } }) { mut v =>
         words(mut v, "title", "Lo que leen tus agentes", 22.0, ui.FACE_SEMIBOLD, k.text)
         v.describe_heading()
-        words(mut v, "sub", "${with.len()} de ${s.snap.repos.len()} repos tienen instrucciones en su rama principal o en tu disco.", 13.0, ui.FACE_REGULAR, k.muted)
+        if s.snap.repos.is_empty() {
+            words(mut v, "sub", "No hay repos para mostrar. Revisa en qué carpetas busca Kokumi.", 13.0, ui.FACE_REGULAR, k.muted)
+            v.row("where", ui.Box { w: .Fill, h: .Hug }) { mut v => button(mut v, k, "b", "Cambiar carpetas…", .Plain, .OpenSettings) }
+        }
+        else { words(mut v, "sub", "${with.len()} de ${s.snap.repos.len()} repos tienen instrucciones en su rama principal o en tu disco.", 13.0, ui.FACE_REGULAR, k.muted) }
         for i in 0..s.snap.blocked.len() {
             words(mut v, "blocked$i", "macOS no me deja leer ${base_name(s.snap.blocked[i])}. Actívalo en Ajustes del Sistema > Privacidad y seguridad > Archivos y carpetas > Kokumi.", 13.0, ui.FACE_REGULAR, k.warn)
         }

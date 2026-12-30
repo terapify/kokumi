@@ -30,6 +30,12 @@ La firma por defecto solo sirve en tu Mac. La primera vez, macOS puede pedir per
 
 ## Cómo se usa
 
+### La primera vez
+
+Kokumi explica en dos pantallas qué hace y después te pregunta en qué carpetas buscar repos. Hasta que haces clic en **Buscar repos** no lee ninguno ni consulta GitHub. Documentos aparece apagada: si la enciendes, macOS puede pedirte permiso para leerla.
+
+Si cierras Kokumi antes de terminar, estas pantallas vuelven a aparecer. Si ya lo usabas, no las ves.
+
 ### Editar y publicar
 
 1. Elige un archivo y escribe en **Editar**. Lo que escribes queda como borrador hasta que lo guardas o lo descartas.
@@ -154,12 +160,13 @@ Todo se cambia en **Ajustes** (⌘, o el engrane), salvo el modelo y el esfuerzo
 
 | Clave | Qué es |
 |---|---|
-| `roots` | Carpetas donde buscar repos, hasta tres niveles; también puede ser la carpeta de un repo. Por defecto, las que existan entre `Developer`, `Projects`, `Code`, `src` y `Documents`. |
+| `roots` | Carpetas donde buscar repos, hasta tres niveles; también puede ser la carpeta de un repo. Las eliges la primera vez. Si la lista está vacía, son las que existan entre `Developer`, `Projects`, `Code`, `src` y `Documents`. |
 | `globals` | Carpeta del repo de globales. Por defecto, `~/Developer/agent-globals`. |
 | `hidden` | Repos que no quieres ver. |
 | `fetch` | Si es `true` (así viene), consulta tus remotos al abrir y cada 15 minutos: `git ls-remote` y `git fetch` de la rama principal. Si la rama principal cambió de nombre, actualiza `origin/HEAD` en tu copia. No toca tus ramas ni tus archivos. |
 | `model` | El modelo que contesta: `fable`, `opus`, `sonnet`, `haiku` o el nombre completo de uno. Vacío, el que Claude Code trae de fábrica. |
 | `effort` | Cuánto piensa: `low`, `medium`, `high`, `xhigh` o `max`. Vacío, lo que Claude Code trae de fábrica. |
+| `welcomed` | Si es `false`, al abrir aparecen las pantallas de la primera vez. |
 | `audit_with_api_key` | Si es `true`, Claude puede usar tu `ANTHROPIC_API_KEY` y el consumo puede cobrarse a esa cuenta. Por defecto Kokumi la quita, para usar tu sesión de Claude Code. Vale para chats, auditorías, cambios en lote y el texto de los PR. |
 
 En la misma carpeta quedan los borradores y el ancho de las columnas (`drafts.json`), el historial (`history.db`, SQLite) y los respaldos de los globales (`backups/`). Si el historial se daña, Kokumi lo aparta con la fecha en el nombre y empieza otro.

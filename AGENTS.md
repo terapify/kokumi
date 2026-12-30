@@ -18,7 +18,7 @@ Antes de dar algo por terminado, corre `check` y `test`.
 
 ## Probar sin tocar archivos reales
 
-- Para ver la app, usa `tools/lab.sh` después de `blood build --dev`: la abre con repos inventados y con un `claude` y un `gh` falsos. Con `"wait:500|click:60,404|shot:/tmp/a.png"` repite esos pasos y se cierra; la lista de pasos está en `tools/drive.m`.
+- Para ver la app, usa `tools/lab.sh` después de `blood build --dev`: la abre con repos inventados y con un `claude` y un `gh` falsos. Con `"wait:500|click:60,404|shot:/tmp/a.png"` repite esos pasos y se cierra; la lista de pasos está en `tools/drive.m`. Con `--welcome` empieza como la primera vez.
 - Para la línea de comandos, usa siempre otro home: `KOKUMI_HOME=/ruta/temporal ./kokumi scan`. Sin eso lee los globales y el historial de la persona, y puede consultar sus repos.
 - No uses `open -b app.kokumi.mac`: abre la app instalada con el home real.
 - En el laboratorio no hagas clic en **Abrir en GitHub** ni en **Ver PR**: abren el navegador de la persona.
@@ -37,6 +37,7 @@ Antes de dar algo por terminado, corre `check` y `test`.
 
 ## Decisiones que no se cambian sin preguntar
 
+- La primera vez no se lee ningún repo ni se consulta un remoto hasta que la persona elige sus carpetas (`State.scan` no hace nada mientras `welcome.on`). Documentos empieza apagada: listarla abre el permiso de macOS; ver si existe, no.
 - Se trabaja sobre la rama principal de cada repo. Se publica por PR; directo solo si la rama no está protegida.
 - Los globales viven en un solo repo. `codex/AGENTS.md` es el `AGENTS.md` de todos los agentes, y cada uno lo lee con un enlace en su propia carpeta. Al guardarlos en un repo se enlazan los archivos que se movieron; después, ningún agente se conecta sin un clic.
 - Claude propone y la persona guarda. Fuera de **Acceso completo**, Claude solo lee, sin hooks ni MCP, y no abre archivos con nombre de secretos.

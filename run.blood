@@ -28,6 +28,13 @@ pub fn Tools.find() -> Tools needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("KOKUMI_HOME") ?? std.sys.Env.var("HOME") ?? ""
     let path = "/opt/homebrew/bin:/usr/local/bin:$home/.local/bin:$home/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     if std.sys.Env.var("PATH") is .Some(inherited) { path = "$inherited:$path" }
+    // Where the managers of Node versions leave `claude`. An app opened from Finder does not know them.
+    for dir in [".claude/local", ".bun/bin", ".volta/bin", ".npm-global/bin", ".local/share/mise/shims", ".asdf/shims", ".local/share/fnm/aliases/default/bin"] { path = "$path:$home/$dir" }
+    if find_program(path, "claude").is_empty() {
+        let last = ""
+        for v in folders("$home/.nvm/versions/node") { if find_program("$v/bin", "claude") != "" { last = v.clone() } }
+        if !last.is_empty() { path = "$path:$last/bin" }
+    }
     Tools {
         support: "$home/Library/Application Support/Kokumi"
         git: find_program(path, "git")
@@ -45,6 +52,15 @@ fn find_program(path: str, name: str) -> str needs { std.sys.Fs } {
         if (try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }) { return full }
     }
     ""
+}
+
+/// Whether git works. A Mac without the tools of Xcode has a `/usr/bin/git` that only offers to
+/// install them, and running it opens that window.
+pub fn Tools.has_git(t: Tools) -> bool needs { std.sys.Process } {
+    if t.git != "/usr/bin/git" { return !t.git.is_empty() }
+    let cmd = std.sys.command("/usr/bin/xcode-select")
+    std.sys.arg(mut cmd, "-p")
+    try { ok(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => false }
 }
 
 /// Everything a child needs from its caller besides the program itself.
