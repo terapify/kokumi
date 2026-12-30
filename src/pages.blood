@@ -53,7 +53,7 @@ fn welcome_repos(k: Look, mut v: ui.View<Msg>) {
         words(mut v, "name", "api-pagos", 14.5, ui.FACE_SEMIBOLD, k.text)
         v.row("file", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
             one_line(mut v, "path", "AGENTS.md", 12.5, ui.FACE_MONO, k.text)
-            readers(mut v, k, .Yes, .Yes)
+            chip(mut v, "who", "Claude y Codex lo leen", k.sky)
         }
     }
     card(mut v, k, "repo") { mut v =>
@@ -61,14 +61,14 @@ fn welcome_repos(k: Look, mut v: ui.View<Msg>) {
         for f in ["CLAUDE.md", "AGENTS.md"] {
             v.row(f, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
                 one_line(mut v, "path", f, 12.5, ui.FACE_MONO, k.text)
-                if f == "CLAUDE.md" { readers(mut v, k, .Yes, .No) } else { readers(mut v, k, .No, .Yes) }
+                if f == "CLAUDE.md" { chip(mut v, "who", "Claude lo lee", k.lavender) } else { chip(mut v, "who", "Codex lo lee", k.sky) }
             }
         }
         rule(mut v, k, "r")
         v.row("warn", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             v.system_symbol("i", "exclamationmark.triangle.fill", 16.0, 12.0, ui.FACE_REGULAR, ui.IconTint.Color { color: k.warn })
             v.decorative()
-            words(mut v, "t", "Claude y Codex leen cosas distintas", 13.0, ui.FACE_REGULAR, k.text)
+            words(mut v, "t", "Tus agentes leen cosas distintas", 13.0, ui.FACE_REGULAR, k.text)
         }
     }
 }
