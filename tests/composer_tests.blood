@@ -69,9 +69,10 @@ test "the native text goes exactly where the box is drawn" {
         s.on(.Go { at: here.clone() })
         s.on(.Show { tab: .Audit })
         for size in [(1180.0f32, 760.0f32), (860.0f32, 520.0f32)] {
-            for full in [false, true] {
+            for (full, web) in [(false, false), (false, true), (true, false)] {
                 let .Some(i) = s.chat_at(here) else { assert false; return }
                 s.chats[i].full = full
+                s.chats[i].web = web
                 s.ask_h = if full { ASK_MAX } else { ASK_MIN }
                 let w = ui.Scene.open<Msg>(16384, size.0, size.1)
                 w.prefer(.Instant)
@@ -111,4 +112,51 @@ test "a long job shows its steps until the answer, which opens GitHub" {
     s.finish(.Setup, false, "", "fatal: no")
     let .Some(bad) = s.toast.clone() else { assert false; return }
     assert bad.tone is .Bad && bad.text == "fatal: no"
+}
+
+test "what a chat may do fits beside the model, with its name when there is room" {
+    let s = with_claude()
+    s.config = Config { model: "opus", effort: "xhigh" }
+    let left = audit_area().child("talk").child("compose").child("box").child("bar").child("left")
+    // How wide the texts are here, taken from the widest column, which has room for all of them.
+    let width = Widths { model: 0.0, web: 0.0, full: 0.0 }
+    for here in [at("/web", "CLAUDE.md"), at("", "claude/CLAUDE.md")] {
+        s.on(.Go { at: here.clone() })
+        s.on(.Show { tab: .Audit })
+        for talk in [520.0f32, 330.0f32, TALK_MIN] {
+            for (full, web) in [(false, false), (false, true), (true, false)] {
+                if full && !here.root.is_empty() { continue }
+                let .Some(i) = s.chat_at(here) else { assert false; return }
+                s.chats[i].full = full
+                s.chats[i].web = web
+                s.panes.talk = talk
+                let w = ui.Scene.open<Msg>(16384, 1180.0, 760.0)
+                w.prefer(.Instant)
+                let sh = ui.Window.headless(.Light)
+                let text = ui.OutlineText {}
+                let _ = w.step_with(s, mut sh, text, draw)
+                let bar = audit_area().child("talk").child("compose").child("box").child("bar")
+                let .Some(row) = w.rect_of(left) else { assert false; return }
+                let .Some(send) = w.rect_of(bar.child(if s.chats[i].busy { "stop" } else { "send" })) else { assert false; return }
+                assert row.x + row.w <= send.x
+                // Each tooltip sits on a button that is drawn.
+                if talk > 500.0 {
+                    if w.rect_of(left.child("model")) is .Some(b) { width.model = b.w - 1.0 - MODEL_PAD }
+                    if w.rect_of(left.child("web")) is .Some(b) { width.web = b.w - CHIP - CHIP_PAD - 3.0 }
+                    if w.rect_of(left.child("full")) is .Some(b) { width.full = b.w - CHIP - CHIP_PAD - 3.0 }
+                }
+                let tips = s.tips(1180.0, 760.0, width)
+                assert tips.len() == if here.root.is_empty() && !full { 2 } else { 1 }
+                for t in tips {
+                    let .Some(b) = w.rect_of(left.child(if t.text.starts_with("Internet") { "web" } else { "full" })) else { assert false; return }
+                    assert std.f32.abs(b.x - t.at.x) < 1.1 && std.f32.abs(b.y - t.at.y) < 1.1 && std.f32.abs(b.w - t.at.w) < 1.1
+                    assert b.w >= CHIP
+                    if talk > 500.0 { assert b.w > CHIP }
+                }
+            }
+        }
+    }
+    // Nothing under a list or a dialog keeps its tooltip.
+    s.on(.Toggle { menu: .Models })
+    assert s.tips(1180.0, 760.0, Widths { model: 90.0, web: 48.0, full: 95.0 }).is_empty()
 }

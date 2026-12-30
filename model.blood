@@ -204,6 +204,8 @@ pub struct Reach {
     pub full: bool = false
     /// It plans a change to many files instead of proposing one text.
     pub plan: bool = false
+    /// It may search the web and open documentation. Everything else stays read-only.
+    pub web: bool = false
 }
 
 @derive(std.Json, Eq)
@@ -218,6 +220,8 @@ pub struct AuditRequest {
     /// Where a global file is on this Mac: `~/.codex/AGENTS.md`.
     pub live: str = ""
     pub reach: Reach = Reach {}
+    /// The person can turn the internet on where this was asked.
+    pub offers_web: bool = false
     /// The other instruction files the same agent sees.
     pub siblings: Vec<Change> = []
 }

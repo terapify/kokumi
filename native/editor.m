@@ -247,6 +247,46 @@ void pt_editor_place(uint32_t which, float x, float y, float w, float h, uint32_
     }
 }
 
+enum { TIPS = 2 };
+
+/// Holds a tooltip over something Blood draws, and lets every click through.
+@interface KokumiTip : NSView
+@end
+@implementation KokumiTip
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
+@end
+
+/// Places a tooltip, in points from the window's top left. Without text there is none.
+void pt_tip(uint32_t which, float x, float y, float w, float h, const uint8_t *bytes, size_t n) {
+    static KokumiTip *tips[TIPS];
+    if (which >= TIPS) return;
+    KokumiTip *tip = tips[which];
+    if (n == 0) {
+        if (tip && !tip.hidden) { tip.toolTip = nil; tip.hidden = YES; }
+        return;
+    }
+    NSView *root = host_window().contentView;
+    if (!root) return;
+    if (!tip) {
+        tip = tips[which] = [KokumiTip new];
+        [root addSubview:tip];
+    }
+    NSRect want = NSMakeRect(x, root.isFlipped ? y : root.bounds.size.height - y - h, w, h);
+    if (!NSEqualRects(tip.frame, want)) tip.frame = want;
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:n encoding:NSUTF8StringEncoding];
+    // Setting it again would close the one on screen.
+    if (![tip.toolTip isEqualToString:text]) tip.toolTip = text;
+    tip.hidden = NO;
+}
+
+/// How wide a text is in the font of the row under the message to Claude.
+float pt_width(const uint8_t *bytes, size_t n) {
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:n encoding:NSUTF8StringEncoding];
+    NSFont *font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    return (float)[text sizeWithAttributes:@{NSFontAttributeName: font}].width;
+}
+
 /// Puts the caret in a field that is on screen.
 void pt_editor_focus(uint32_t which) {
     KokumiEditor *e = editor(which);

@@ -28,9 +28,10 @@ pub const ASK_MAX: f32 = 146.0
 priv const TITLEBAR: f32 = 44.0
 priv const HEADER: f32 = 100.0
 priv const BANNER: f32 = 44.0
-/// The row under the box with the full access switch, off and on.
-priv const FULL_OFF: f32 = 60.0
-priv const FULL_ON: f32 = 66.0
+/// The buttons beside the model: only the symbol, and what goes around a name.
+priv const CHIP: f32 = 28.0
+priv const CHIP_PAD: f32 = 8.0
+priv const CHIP_GAP: f32 = 4.0
 /// The list of models.
 priv const MODELS_W: f32 = 312.0
 /// The row above the conversation, as tall as the one above the proposal.
@@ -114,14 +115,8 @@ pub fn State.talk_w(s: State, w: f32) -> f32 {
     std.num.max<f32>(TALK_MIN, std.num.min<f32>(want, room - REVIEW_MIN))
 }
 
-/// What there is under the box where the person writes.
-fn State.below_ask(s: State) -> f32 {
-    if !s.can_have_all(s.at) { return BOX_BOTTOM }
-    if s.chat_at(s.at) is .Some(i) { if s.chats[i].full { FULL_ON } else { FULL_OFF } } else { FULL_OFF }
-}
-
-/// The room for that box and what goes under it, at the bottom of the window.
-fn State.compose_h(s: State) -> f32 { BOX_TOP + ASK_TOP + s.ask_h + BAR_H + s.below_ask() }
+/// The room for the box where the person writes, at the bottom of the window.
+fn State.compose_h(s: State) -> f32 { BOX_TOP + ASK_TOP + s.ask_h + BAR_H + BOX_BOTTOM }
 
 /// The conversation is on screen, with its box.
 fn State.is_composing(s: State) -> bool { s.loaded && s.page is .File && s.tab is .Audit && s.chat_at(s.at).is_some() }
@@ -129,7 +124,7 @@ fn State.is_composing(s: State) -> bool { s.loaded && s.page is .File && s.tab i
 /// Where the native box for the message goes in a window of `w` by `h`, or `.None` when it must hide.
 pub fn State.ask_rect(s: State, w: f32, h: f32) -> Option<ui.Rect> {
     if !s.is_composing() || !(s.dialog is .None) || !(s.menu is .None) { return .None }
-    .Some(ui.Rect.new(s.side_w(w) + BOX_LEFT + ASK_SIDE, h - s.below_ask() - BAR_H - s.ask_h, s.talk_w(w) - BOX_LEFT - BOX_RIGHT - ASK_SIDE * 2.0, s.ask_h))
+    .Some(ui.Rect.new(s.side_w(w) + BOX_LEFT + ASK_SIDE, h - BOX_BOTTOM - BAR_H - s.ask_h, s.talk_w(w) - BOX_LEFT - BOX_RIGHT - ASK_SIDE * 2.0, s.ask_h))
 }
 
 /// How much of the bottom the editor leaves free: the native view covers everything Blood draws.
@@ -669,13 +664,12 @@ fn composer(s: State, c: Chat, closed: bool, k: Look, mut v: ui.View<Msg>) {
             let clip = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(ASK_INSET, 7.0) })
             v.col("ask", ui.Box { w: .Fill, h: .Fixed(s.ask_h), style: clip }) { mut v => words(mut v, "t", if c.ask.is_empty() { "Pregunta o pide un cambio" } else { c.ask }, 13.0, ui.FACE_REGULAR, if c.ask.is_empty() { k.muted } else { k.text }) }
             v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), align: .Center, gap: 8.0 }) { mut v =>
-                model_button(s, c, k, mut v)
+                bar_left(s, c, k, mut v)
                 v.spacer("s", .Fill, .Fixed(1.0))
                 if c.busy { round_button(mut v, k, "stop", "stop.fill", "Detener", .Some(.StopAudit)) }
                 else { round_button(mut v, k, "send", "arrow.up", "Enviar", if c.ask.trim().is_empty() || closed { .None } else { .Some(.Send) }) }
             }
         }
-        if s.can_have_all(s.at) { full_switch(c, s.below_ask(), k, mut v) }
     }
 }
 
@@ -689,15 +683,118 @@ fn model_label(s: State, c: Chat) -> str {
     if name.is_empty() { "Esfuerzo ${std.text.lower(effort)}" } else { "$name · $effort" }
 }
 
-fn model_button(s: State, c: Chat, k: Look, mut v: ui.View<Msg>) {
+/// How wide the texts of the row with the model are.
+@derive(Copy)
+pub struct Widths { model: f32, web: f32, full: f32 }
+
+/// How that row is laid out: how wide each button is, or 0 when there is none.
+@derive(Copy)
+struct Fit { model: f32, web: f32 = 0.0, full: f32 = 0.0 }
+
+/// Around the name of the model: its sides, the arrow and the gap between them.
+priv const MODEL_PAD: f32 = ASK_INSET * 2.0 + 5.0 + 11.0
+
+/// What fits beside the model in a window `w` points wide. A name shows when there is room for it:
+/// first those of all, then only of what is on. The symbols always fit. Drawing and `tips` share it.
+fn State.fit(s: State, c: Chat, w: f32, text: Widths) -> Fit {
+    let room = s.talk_w(w) - BOX_LEFT - BOX_RIGHT - ASK_SIDE * 2.0 - CHIP - 8.0
+    // Full access already includes the internet.
+    let web = s.can_go_online(s.at) && !c.full
+    let all = s.can_have_all(s.at)
+    let web_name = if web { text.web + CHIP_PAD + 3.0 } else { 0.0 }
+    let full_name = if all { text.full + CHIP_PAD + 3.0 } else { 0.0 }
+    let chips = (if web { CHIP + CHIP_GAP } else { 0.0 }) + if all { CHIP + CHIP_GAP } else { 0.0 }
+    let model = text.model + MODEL_PAD
+    let every = model + chips + web_name + full_name <= room
+    let some = model + chips + (if c.web { web_name } else { 0.0 }) + if c.full { full_name } else { 0.0 } <= room
+    Fit {
+        model: std.num.min<f32>(model, room - chips)
+        web: if !web { 0.0 } else if every || some && c.web { CHIP + web_name } else { CHIP }
+        full: if !all { 0.0 } else if every || some && c.full { CHIP + full_name } else { CHIP }
+    }
+}
+
+/// The model, and what this conversation may do besides reading.
+fn bar_left(s: State, c: Chat, k: Look, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(12.5, ui.FACE_MEDIUM)
     let label = model_label(s, c)
+    let f = s.fit(c, v.width(), Widths { model: v.measure_text(label, font), web: v.measure_text(WEB_NAME, font), full: v.measure_text(FULL_NAME, font) })
+    let short = label.clone()
+    let n = char_count(label)
+    while n > 4 && v.measure_text(short, font) + MODEL_PAD > f.model + 0.5 { n -= 1; short = clip(label, n) }
+    v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: CHIP_GAP }) { mut v =>
+        model_button(s, label, short, f.model, k, mut v)
+        if f.web > 0.0 { chip_switch(mut v, k, "web", "globe", WEB_NAME, web_tip(c), f.web, c.web, c.busy, k.accent, .Web) }
+        if f.full > 0.0 { chip_switch(mut v, k, "full", if c.full { "lock.open" } else { "lock" }, FULL_NAME, full_tip(c), f.full, c.full, c.busy, k.warn, .Full) }
+    }
+}
+
+fn model_button(s: State, label: str, short: str, w: f32, k: Look, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(if s.menu is .Models { k.picked } else { ui.Color.clear() }), hover_bg: .Some(k.picked), pressed_bg: .Some(k.line), radius: 7.0 })
-    v.row("model", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets.xy(ASK_INSET, 0.0) }) { mut v =>
-        words(mut v, "t", label, 12.5, ui.FACE_MEDIUM, k.muted)
+    v.row("model", ui.Box { w: .Fixed(w + 1.0), h: .Fixed(28.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets.xy(ASK_INSET, 0.0) }) { mut v =>
+        words(mut v, "t", short, 12.5, ui.FACE_MEDIUM, k.muted)
         v.system_symbol("i", "chevron.down", 11.0, 8.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: k.muted })
     }
     v.on_click(.Toggle { menu: .Models })
     v.describe_label("Modelo y esfuerzo: $label")
+}
+
+pub const WEB_NAME: str = "Internet"
+pub const FULL_NAME: str = "Acceso completo"
+
+/// What the internet means for this conversation, for the tooltip.
+fn web_tip(c: Chat) -> str {
+    let what = if c.web { "Internet está encendido. Claude busca en la web y abre documentación. Lo que busca sale de tu Mac." }
+        else { "Internet está apagado. Si lo enciendes, Claude busca en la web y abre documentación. Lo que busca sale de tu Mac." }
+    "$what${wait_tip(c)}"
+}
+
+fn full_tip(c: Chat) -> str {
+    let what = if c.full { "Acceso completo está encendido. Claude ejecuta, usa tus MCP, escribe y lee secretos sin preguntarte." }
+        else { "Acceso completo está apagado: Claude solo lee y evita archivos de secretos. Si lo enciendes, ejecuta, usa tus MCP, escribe y lee secretos sin preguntarte." }
+    "$what${wait_tip(c)}"
+}
+
+fn wait_tip(c: Chat) -> str { if c.busy { " Puedes cambiarlo cuando Claude termine." } else { "" } }
+
+/// A tooltip and the button it explains.
+pub struct Tip { at: ui.Rect, text: str }
+
+/// The tooltips on screen, in a window of `w` by `h`. macOS shows them, because the native text would
+/// cover one drawn here.
+pub fn State.tips(s: State, w: f32, h: f32, text: Widths) -> Vec<Tip> {
+    if !s.is_composing() || !(s.dialog is .None) || !(s.menu is .None) { return [] }
+    let .Some(i) = s.chat_at(s.at) else { return [] }
+    let f = s.fit(s.chats[i], w, text)
+    let x = s.side_w(w) + BOX_LEFT + ASK_SIDE + f.model + 1.0 + CHIP_GAP
+    let y = h - BOX_BOTTOM - (BAR_H + CHIP) / 2.0
+    let out: Vec<Tip> = []
+    if f.web > 0.0 { out.push(Tip { at: ui.Rect.new(x, y, f.web, CHIP), text: web_tip(s.chats[i]) }); x += f.web + CHIP_GAP }
+    if f.full > 0.0 { out.push(Tip { at: ui.Rect.new(x, y, f.full, CHIP), text: full_tip(s.chats[i]) }) }
+    out
+}
+
+/// A switch as a button: a symbol, its name if `w` leaves room, and color while it is on.
+fn chip_switch(mut v: ui.View<Msg>, k: Look, key: str, symbol: str, name: str, tip: str, w: f32, on: bool, busy: bool, ink: ui.Color, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(CHIP) }) { mut v =>
+        let bg = if on { ui.Color.over_srgb(k.raised, ink, 0.14) } else { ui.Color.clear() }
+        if busy {
+            let st = v.style(ui.Style { bg: .Some(bg), radius: 7.0 })
+            v.rect("b", ui.Box { w: .Fill, h: .Fill, style: st })
+        } else {
+            let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { ui.Color.over_srgb(k.raised, ink, 0.22) } else { k.picked }), pressed_bg: .Some(k.line), radius: 7.0 })
+            v.button_box("b", "", .Fill, .Fill, st, move msg)
+        }
+        v.describe_label("$name. $tip")
+        v.describe_switch(on)
+        if busy { v.describe(ui.DISABLED, "") }
+        v.row("i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+            v.decorative()
+            let color = if on { ink } else { k.muted }
+            v.system_symbol("s", symbol, 16.0, 13.0, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+            if w > CHIP { words(mut v, "t", name, 12.5, ui.FACE_MEDIUM, color) }
+        }
+    }
 }
 
 /// The models and the efforts, over the box where the person writes. The choice is for every
@@ -756,18 +853,6 @@ fn list_choice(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, mov
     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
 
-/// Full access for one conversation, with what it means in plain words.
-fn full_switch(c: Chat, tall: f32, k: Look, mut v: ui.View<Msg>) {
-    v.row("full", ui.Box { w: .Fill, h: .Fixed(tall), align: .Center, gap: 10.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: ASK_SIDE + ASK_INSET, right: ASK_SIDE } }) { mut v =>
-        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-            words(mut v, "l", "Acceso completo", 12.0, ui.FACE_MEDIUM, if c.full { k.warn } else { k.muted })
-            if c.full { words(mut v, "h", "Ejecuta, usa tus MCP, escribe y lee secretos sin preguntarte.", 11.5, ui.FACE_REGULAR, k.text) }
-            else { words(mut v, "h", "Solo lee. Evita archivos de secretos.", 11.5, ui.FACE_REGULAR, k.muted) }
-        }
-        if c.busy { words(mut v, "on", if c.full { "Activo" } else { "Apagado" }, 12.0, ui.FACE_REGULAR, k.muted) } else { toggle(mut v, k, "on", "Acceso completo en este chat", c.full, .Full) }
-    }
-}
-
 /// The edge of a column, to drag it. `from` is where the column starts.
 fn grip(mut v: ui.View<Msg>, k: Look, key: str, held: bool, column: Column, from: f32) {
     let st = v.style(ui.Style { bg: .Some(if held { k.picked } else { ui.Color.clear() }), hover_bg: .Some(k.picked) })
@@ -799,9 +884,12 @@ fn turn(s: State, c: Chat, j: u64, k: Look, mut v: ui.View<Msg>) {
         if from > 0 { words(mut v, "more", "$from pasos antes", 12.0, ui.FACE_REGULAR, k.muted) }
         for i in from..t.looked.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => one_line(mut v, "t", t.looked[i], 12.0, ui.FACE_REGULAR, k.muted) } }
     } else if !t.looked.is_empty() {
-        let read = t.looked.len() - std.num.min(t.did.len(), t.looked.len())
+        let read = t.looked.len() - std.num.min(t.did.len() + t.web.len(), t.looked.len())
         if read > 0 { words(mut v, "looked", if t.looked.len() == 1 { t.looked[0].clone() } else if read == 1 { "Hizo 1 lectura o búsqueda" } else { "Hizo $read lecturas y búsquedas" }, 12.0, ui.FACE_REGULAR, k.muted) }
-        // Whatever it did with full access is always in sight.
+        // What left this Mac is always in sight, and so is whatever it did with full access.
+        if !t.web.is_empty() { v.col("web", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            for i in 0..t.web.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => words(mut v, "t", t.web[i], 12.0, ui.FACE_REGULAR, k.muted) } }
+        } }
         if !t.did.is_empty() { v.col("did", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
             for i in 0..t.did.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => words(mut v, "t", t.did[i], 11.5, ui.FACE_MONO, k.muted) } }
         } }

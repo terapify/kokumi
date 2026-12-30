@@ -3,6 +3,7 @@
 //
 //   click:x,y            in points from the top left corner of the window
 //   drag:x,y,x2,y2
+//   tips                 writes each tooltip on screen and its place to kokumi.log in the lab
 //   type:text            all at once; slow:text types it at a human pace
 //   key:name[:cmd|shift] a letter, "," or esc, ret, up, down
 //   size:w,h             of the content
@@ -131,6 +132,13 @@ static void next(void) {
         for (int i = 1; drag && i <= 10; i++) mouse(NSEventTypeLeftMouseDragged, x + dx * i / 10, y + dy * i / 10);
         mouse(NSEventTypeLeftMouseUp, x + dx, y + dy);
         after(drag ? 500 : 250);
+    } else if ([op isEqual:@"tips"]) {
+        for (NSView *v in w.contentView.subviews) {
+            if (v.hidden || !v.toolTip.length) continue;
+            NSRect r = [v convertRect:v.bounds toView:nil];
+            fprintf(stderr, "tip %.0f,%.0f %.0fx%.0f %s\n", r.origin.x, w.contentView.bounds.size.height - NSMaxY(r), r.size.width, r.size.height, v.toolTip.UTF8String);
+        }
+        after(0);
     } else if ([op isEqual:@"type"]) {
         type_text(arg, 0);
         after(300);

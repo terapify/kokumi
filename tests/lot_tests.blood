@@ -50,6 +50,13 @@ test "only a conversation with full access starts without limits" {
     let full = line(t, "", Reach { dirs: ["/web"], full: true })
     assert full.contains("--permission-mode bypassPermissions") && !full.contains("--restricted") && !full.contains("--tools") && !full.contains("--settings")
     for x in [repo.clone(), global.clone(), plan.clone(), full.clone()] { assert x.contains("--no-session-persistence") && x.contains("-u ANTHROPIC_API_KEY") }
+    // The internet adds two tools and nothing else, and a plan never has it.
+    let off = line(t, "/web", Reach {})
+    let on = line(t, "/web", Reach { web: true })
+    assert on.contains("--tools Read,Glob,Grep,WebSearch,WebFetch") && on.contains("\"allow\":[\"WebSearch\",\"WebFetch(domain:code.claude.com)\"") && !on.contains("\"WebFetch\"")
+    for kept in ["--restricted", "--strict-mcp-config", "--permission-mode dontAsk", "disableAllHooks", "\"deny\":[\"Read(**/.env*)\""] { assert on.contains(kept) && off.contains(kept) }
+    assert !off.contains("Web") && line(t, "", Reach { web: true }).contains("--tools WebSearch,WebFetch")
+    assert line(t, "", Reach { dirs: ["/web"], plan: true, web: true }) == plan
     // Asking for it anywhere else changes nothing.
     assert line(t, "/web", Reach { full: true }).contains("--restricted") && line(t, "", Reach { full: true, plan: true }).contains("--restricted")
 }

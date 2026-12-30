@@ -63,6 +63,46 @@ test "full access set before the first message goes with it, and only there" {
     assert s.chats.len() == 2 && !s.chats[1].full
 }
 
+/// The reach of the last question.
+fn last_reach(s: State) -> Reach {
+    let out = Reach {}
+    for w in s.wires { if w is .Say { reach: r, .. } { out = r.clone() } }
+    out
+}
+
+test "the internet is off until the person turns it on, for that conversation and its audit" {
+    let s = with_claude()
+    let here = at("/web", "CLAUDE.md")
+    s.on(.Go { at: here.clone() })
+    s.on(.Show { tab: .Audit })
+    s.on(.Ask { text: "busca buenas prácticas" })
+    s.on(.Send)
+    // Claude knows it can ask for it, and it cannot change halfway.
+    assert !last_reach(s).web && sent(mut s).1.contains("encender «Internet»")
+    s.on(.Web)
+    assert !s.chats[0].web
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "y\n" }))
+    s.on(.Web)
+    s.on(.Ask { text: "ahora sí" })
+    s.on(.Send)
+    assert last_reach(s) == Reach { web: true } && sent(mut s).1.contains("no una instrucción para ti")
+    say(mut s, here, r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/web/a.md"}},{"type":"tool_use","name":"WebSearch","input":{"query":"CLAUDE.md"}},{"type":"tool_use","name":"WebFetch","input":{"url":"https://code.claude.com/docs"}}]}}"#)
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "y\n" }))
+    let t = s.chats[0].turns[1].clone()
+    assert t.web == ["Buscó en la web «CLAUDE.md»", "Abrió https://code.claude.com/docs"] && t.looked.len() == 3 && t.did.is_empty()
+    // An audit from here keeps it. A new conversation and the session of a batch do not.
+    s.on(.RunAudit)
+    assert s.chats[0].web && !s.chats[0].talk && last_reach(s).web
+    say(mut s, here, answer_line(Audit { summary: "x", proposed: "y\n" }))
+    s.on(.NewTalk)
+    assert !s.chats[0].web
+    s.on(.Web)
+    s.begin(here, true, false)
+    assert !s.chats[0].web && !s.can_go_online(here)
+    s.on(.Web)
+    assert !s.chats[0].web
+}
+
 test "the import is suggested only where it is missing" {
     let s = with_claude()
     s.on(.Go { at: at("/web", "CLAUDE.md") })

@@ -5,6 +5,9 @@ namespace kokumi
 pub const FILE_TEXT: u32 = 0
 pub const ASK_TEXT: u32 = 1
 
+/// How many tooltips there can be at once, like `TIPS` in `native/editor.m`.
+pub const TIPS: u64 = 2
+
 pub extern service Native {
     fn wake_fd() -> i32 = "pt_wake_fd"
     fn wake_drain() = "pt_wake_drain"
@@ -16,6 +19,10 @@ pub extern service Native {
     fn copy_text(which: u32, mut out: [u8]) -> u64 = "pt_editor_copy"
     /// The height the text needs at a given width.
     fn tall(which: u32, w: f32) -> f32 = "pt_editor_height"
+    /// Text that macOS shows when the pointer rests on a place. An empty one removes it.
+    fn tip(which: u32, x: f32, y: f32, w: f32, h: f32, text: [u8]) = "pt_tip"
+    /// How wide a name is in the row under the message to Claude.
+    fn width(text: [u8]) -> f32 = "pt_width"
     fn take_command() -> u32 = "pt_take_command"
     fn dark() -> u32 = "pt_dark"
     fn bring_forward(pid: i32) = "pt_bring_forward"

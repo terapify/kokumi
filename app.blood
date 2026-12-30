@@ -161,6 +161,8 @@ pub enum Msg {
     /// Asks for the proposal again, on the text the file has now.
     AskAgain
     UndoProposal
+    /// Lets the conversation on screen use the internet, or not.
+    Web
     /// Gives the conversation on screen full access, or takes it away.
     Full
     /// Starts the change to many files again.
@@ -667,6 +669,8 @@ pub fn State.on(mut s: State, move msg: Msg) {
                 s.tab = .Audit
             }
         }
+        // The next question finds another reach and opens another process.
+        .Web => if s.chat_at(s.at) is .Some(i) { if !s.chats[i].busy && s.can_go_online(s.at) { s.chats[i].web = !s.chats[i].web } }
         .Full => if s.chat_at(s.at) is .Some(i) {
             if !s.chats[i].busy && s.can_have_all(s.at) {
                 s.chats[i].full = !s.chats[i].full
@@ -751,6 +755,12 @@ fn State.cut(mut s: State, i: u64) {
 /// to go. Inside a repo, whoever wrote its files could tell Claude what to run.
 pub fn State.can_have_all(s: State, at: Target) -> bool {
     if s.chat_at(at) is .Some(i) { at.root.is_empty() && !at.is_lot() && at.path != GUIDE_PATH && !s.chats[i].task } else { false }
+}
+
+/// Any conversation about one file can use the internet. The sessions of a batch cannot: they run
+/// several at a time and nobody is looking.
+pub fn State.can_go_online(s: State, at: Target) -> bool {
+    if s.chat_at(at) is .Some(i) { !at.is_lot() && at.path != GUIDE_PATH && !s.chats[i].task } else { false }
 }
 
 /// Brings what the history says about a conversation up to date.
@@ -987,14 +997,17 @@ fn State.audit(mut s: State) {
 fn State.begin(mut s: State, at: Target, task: bool, talk: bool) {
     let ask = ""
     let full = false
+    let web = false
     if s.chat_at(at) is .Some(i) {
         ask = s.chats[i].ask.clone()
         // Set on an empty conversation that is still on screen, it was for what comes now. A session
         // of a batch never has it.
         full = s.chats[i].full && s.chats[i].turns.is_empty() && s.tab is .Audit && s.at == at && !task
+        // An audit asked for from a conversation with internet is what the person turned it on for.
+        web = s.chats[i].web && (s.chats[i].turns.is_empty() || !talk) && s.tab is .Audit && s.at == at && !task
         s.let_go(i)
     }
-    s.chats.push(Chat { at: at.clone(), task, talk, full, ask })
+    s.chats.push(Chat { at: at.clone(), task, talk, full, web, ask })
 }
 
 /// Whether the person can talk with Claude about the file on screen.
@@ -1059,7 +1072,8 @@ fn State.send(mut s: State, at: Target, ask: str) {
         }
         reach = Reach { dirs: s.readable(), full: s.chats[i].full }
     }
-    let req = AuditRequest { path: at.path.clone(), text: start.clone(), root: at.root.clone(), live, reach: reach.clone(), siblings, talk: s.chats[i].talk }
+    reach.web = s.chats[i].web && !reach.full && s.can_go_online(at)
+    let req = AuditRequest { path: at.path.clone(), text: start.clone(), root: at.root.clone(), live, reach: reach.clone(), siblings, talk: s.chats[i].talk, offers_web: s.can_go_online(at) }
     // A published change is not on the main branch yet, and Claude would take it for a rejected one.
     let full = ask.clone()
     if (s.pulls.find_index { p => p.at == at && p.text != now }) is .Some(p) { full.push(in_pull(s.pulls[p].text)) }

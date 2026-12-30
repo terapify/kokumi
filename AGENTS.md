@@ -40,6 +40,7 @@ Antes de dar algo por terminado, corre `check` y `test`.
 - Se trabaja sobre la rama principal de cada repo. Se publica por PR; directo solo si la rama no está protegida.
 - Los globales viven en un solo repo. `codex/AGENTS.md` es el `AGENTS.md` de todos los agentes, y cada uno lo lee con un enlace en su propia carpeta. Al guardarlos en un repo se enlazan los archivos que se movieron; después, ningún agente se conecta sin un clic.
 - Claude propone y la persona guarda. Fuera de **Acceso completo**, Claude solo lee, sin hooks ni MCP, y no abre archivos con nombre de secretos.
+- **Internet** es por chat, empieza apagado y nunca vale en los lotes. Busca en toda la web, pero solo abre documentación (`DOC_SITES` en `audit.blood`): una dirección libre podría sacar datos de un repo.
 - **Acceso completo** es por chat, empieza apagado y solo existe en los globales: el texto de un repo podría pedirle a Claude que ejecute algo.
 - Se usa el programa oficial `claude -p` con la sesión de la persona. Kokumi nunca lee ni guarda credenciales.
 - Solo `CLAUDE.md` y `AGENTS.md`.

@@ -53,6 +53,8 @@ Al usar una propuesta, las notas o hallazgos que resuelve quedan marcados. La ma
 
 **Varios chats.** Haz clic en el nombre del chat, arriba, para ver los de ese archivo y seguir con cualquiera. **+** empieza uno nuevo; el anterior queda en la lista. Puedes cambiar de archivo mientras Claude trabaja: la barra lateral muestra un indicador que gira donde sigue trabajando y un globo donde ya contestó, o no pudo, y no lo has visto.
 
+**Internet.** Empieza apagado en cada chat, también al reabrirlo. Enciéndelo con el globo, junto al modelo, si Claude necesita algo reciente, como las recomendaciones para un modelo nuevo. Vale desde el siguiente mensaje y también si haces clic en **Auditar** desde ese chat. La respuesta lista lo que buscó y las páginas que abrió. Los cambios en lote no lo usan. Más en [Internet](#internet).
+
 **Modelo y esfuerzo.** Se eligen abajo de donde escribes y valen para todos los chats y los cambios en lote, desde el siguiente mensaje. **Predeterminado** es el modelo que Claude Code trae de fábrica: Kokumi lo corre sin leer tu `settings.json`, salvo con **Acceso completo**, que sí usa tu configuración. Cambiar de modelo abre otro proceso, así que se corta lo que Claude haya dejado corriendo.
 
 ### Los globales
@@ -113,17 +115,24 @@ Al reabrir un chat o una auditoría empieza otro proceso de Claude, que recibe t
 
 - **Tu sesión y tu plan.** Kokumi corre el programa oficial `claude -p` con tu propia sesión, y todo cuenta contra los límites de tu plan. No lee ni guarda credenciales.
 - **Qué se envía.** El texto del archivo y lo que Claude lea se envían a Claude.
-- **Qué puede hacer Claude.** Salvo con **Acceso completo**, solo leer, sin hooks y sin MCP: dentro del repo, o en tus repos y tus globales si el chat es de un global o de un lote.
+- **Qué puede hacer Claude.** Salvo con **Acceso completo**, solo leer, sin hooks y sin MCP: dentro del repo, o en tus repos y tus globales si el chat es de un global o de un lote. Si enciendes **Internet**, también busca en la web.
 - **Secretos.** No abre archivos cuyo nombre indica secretos (`.env`, llaves, `*secret*`, `*credential*` y otros), pero ninguna lista de nombres es completa: si un secreto está en un archivo común, podría leerlo.
 - **Qué queda guardado.** El historial vive solo en tu Mac, sin cifrar, y eliminar un chat o una auditoría lo borra del archivo. Claude Code no guarda copia de estas sesiones. Cada archivo tiene su proceso, que se cierra tras 10 minutos sin uso o al salir.
 - **Al publicar.** Kokumi arma el commit con los comandos internos de git y sube solo ese commit. Si el archivo cambió en GitHub mientras editabas, se detiene; también si `origin` lee de un repo y sube a otro. Respeta los hooks `pre-push` y la protección de ramas, aunque seas admin.
 - **Tus globales.** Antes de reemplazar algo, lo copia a `backups/`. Solo toca el archivo global de cada agente; credenciales, historial y ajustes no se tocan.
 
+### Internet
+
+Con **Internet** encendido, Claude puede buscar en toda la web, pero solo abre páginas de documentación: las de los agentes que Kokumi conoce y las que Claude Code ya trae permitidas. Sigue sin poder escribir ni ejecutar nada.
+
+- **Lo que busca sale de tu Mac.** Kokumi le pide no poner nada de tus archivos en una búsqueda, pero no puede impedirlo: el texto de un repo podría pedirle lo contrario. Piénsalo antes de encenderlo en un repo ajeno o con datos delicados.
+- **Una página puede traer instrucciones.** Revisa la propuesta antes de usarla, como siempre.
+
 ### Acceso completo
 
 Un archivo global no es de un proyecto, así que en su chat Claude puede leer tu otro global y los repos que ves en Kokumi, sin archivos de secretos. No puede abrir el resto de `~/.claude` ni de `~/.codex`, donde están las transcripciones de tus sesiones.
 
-Si necesitas más, activa **Acceso completo** abajo de donde escribes. En ese chat Claude corre como en tu terminal: ejecuta comandos, usa internet y tus MCP, puede leer secretos y escribe en disco **sin preguntarte**. La respuesta lista lo que ejecutó y escribió. Siempre empieza apagado, también al reabrir un chat, y **Detener** o apagarlo termina los comandos que dejó corriendo.
+Si necesitas más, activa **Acceso completo** con el candado, junto al modelo. En ese chat Claude corre como en tu terminal: ejecuta comandos, usa internet y tus MCP, puede leer secretos y escribe en disco **sin preguntarte**. La respuesta lista lo que ejecutó y escribió. Siempre empieza apagado, también al reabrir un chat, y **Detener** o apagarlo termina los comandos que dejó corriendo.
 
 No existe en los chats de un repo: ahí, lo que alguien escribió en sus archivos podría pedirle a Claude que ejecute algo.
 

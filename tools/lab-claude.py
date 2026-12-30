@@ -92,6 +92,7 @@ def write_answer(summary, findings, proposed):
 
 def main():
     model = ARGS[ARGS.index("--model") + 1] if "--model" in ARGS else "opus"
+    online = any("WebSearch" in a for a in ARGS)
     plans = any('"files"' in a for a in ARGS)
     for turn, line in enumerate(sys.stdin):
         asked = text_of(line)
@@ -108,6 +109,9 @@ def main():
             write_answer("Agregué la regla al final.", [], file + "\n\n## Antes de un PR\n\n- Corre las pruebas y pega el resultado en la descripción.")
             continue
         fixed = file.replace("Corre `pnpm test` antes", "Corre `pnpm test:unit` antes").replace("\n- Escribe código limpio y de buena calidad.", "")
+        if online:
+            use("WebSearch", {"query": "buenas prácticas CLAUDE.md"})
+            use("WebFetch", {"url": "https://code.claude.com/docs/en/memory"})
         if turn == 0:
             say("Reviso los comandos y las rutas que menciona el archivo.")
             use("Read", {"file_path": os.getcwd() + "/package.json"})

@@ -24,6 +24,8 @@ pub struct Turn {
     pub fresh: Vec<u64> = []
     /// What Claude did besides reading, in a conversation with full access.
     pub did: Vec<str> = []
+    /// The searches and pages of the web, which are also in `looked`.
+    pub web: Vec<str> = []
     /// The files of a change to many, and the title of its pull requests.
     pub plan: Vec<Step> = []
     pub title: str = ""
@@ -71,6 +73,8 @@ pub struct Chat {
     pub sent: Vec<Went> = []
     /// The person gave it full access. Never written down, so an old conversation opens without it.
     pub full: bool = false
+    /// The person let it use the internet. Never written down either.
+    pub web: bool = false
     /// The model that answers, as Claude Code calls it, once it said so.
     pub model: str = ""
     /// What the settings said when the last question went out.
@@ -121,6 +125,7 @@ pub fn Chat.hear(mut c: Chat, line: [u8]) {
                     let (what, acted) = tool_line(b, c.at.root)
                     if what.is_empty() { continue }
                     if acted { c.turns[last].did.push(what.clone()) }
+                    if one_of(["WebSearch", "WebFetch"], field(b, "name")) { c.turns[last].web.push(what.clone()) }
                     c.turns[last].looked.push(what)
                 }
             }

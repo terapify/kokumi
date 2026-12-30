@@ -208,6 +208,7 @@ pub fn run_window(at: Target, tab: Tab) -> u8 needs { ui.WindowHost, Native, std
         }
         sync_editor(mut shown, s, r)
         if sync_ask(mut asked, mut s, r) { r.invalidate_all() }
+        sync_tips(r, s)
         point(mut r, s, mut edge)
     }
     // The window may close in the same turn as the last click.
@@ -643,4 +644,17 @@ fn sync_ask(mut asked: Shown, mut s: State, r: ui.app.Runner<u8, Msg>) -> bool n
     Native.place(ASK_TEXT, box.x, box.y, box.w, box.h, 1)
     if s.focus_ask { s.focus_ask = false; Native.focus(ASK_TEXT) }
     grew
+}
+
+/// Puts the tooltips over their buttons.
+fn sync_tips(r: ui.app.Runner<u8, Msg>, s: State) needs { ui.WindowHost, Native } {
+    let tips: Vec<Tip> = []
+    if r.window(1u8) is .Some(info) { if s.chat_at(s.at) is .Some(i) {
+        let width = Widths { model: Native.width(std.bytes.of_str(model_label(s, s.chats[i]))), web: Native.width(std.bytes.of_str(WEB_NAME)), full: Native.width(std.bytes.of_str(FULL_NAME)) }
+        tips = s.tips(info.w, info.h, width)
+    } }
+    for i in 0..TIPS {
+        if i < tips.len() { let b = tips[i].at; Native.tip(i.to_u32(), b.x, b.y, b.w, b.h, std.bytes.of_str(tips[i].text)) }
+        else { Native.tip(i.to_u32(), 0.0, 0.0, 0.0, 0.0, std.bytes.of_str("")) }
+    }
 }
