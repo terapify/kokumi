@@ -211,3 +211,7 @@ Necesitas las herramientas de Xcode y [Blood](https://blood-lang.org) 0.0.26. `m
 Para una versión nueva, cambia `version` en `package.blood`, haz el commit y corre `macos/release.sh`. Firma la app como Terapify, la notariza con Apple y deja el `.zip` en `build/`; no publica nada.
 
 `KOKUMI_HOME` cambia el home que usa la app; las pruebas lo usan para no tocar tus archivos. El editor de texto es un `NSTextView` (`native/editor.m`) porque Blood 0.0.26 todavía no edita texto de varias líneas. Blood es pre-alfa: fija la versión.
+
+## Licencia
+
+[MIT](LICENSE).
