@@ -9,8 +9,8 @@
 #
 # KOKUMI_LAB  the lab folder                  KOKUMI_BIN     another binary, not signed with the hardened runtime
 # LAB_SECONDS stops a replay that hangs (25)  LAB_DELAY      seconds between words of the stand-in Claude
-# LAB_WORK    seconds it takes per batch file LAB_GH         seconds to create the repo of the globals
-# LAB_GH_FAIL makes that step fail
+# LAB_WORK    seconds per batch file or PR    LAB_GH         seconds to create the repo of the globals
+# LAB_GH_FAIL makes that step fail            LAB_DESCRIBE_FAIL  makes the text of a PR fail
 #
 # Do not press "Abrir en GitHub" or "Ver PR" here: they open the real browser.
 set -eu

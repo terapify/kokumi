@@ -1151,6 +1151,13 @@ fn sheet(mut v: ui.View<Msg>, k: Look, key: str, open: bool, title: str, body: |
     }
 }
 
+/// The place of a field that cannot be typed in yet.
+fn closed_field(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(34.0), style: st }) { _ => () }
+    v.describe_label(label)
+    v.describe(ui.DISABLED, "")
+}
+
 fn dialogs(s: State, k: Look, mut v: ui.View<Msg>) {
     sheet(mut v, k, "publish", s.dialog is .Publish, "Crear PR") { mut v =>
         let changes = s.changes(s.at.root)
@@ -1158,16 +1165,38 @@ fn dialogs(s: State, k: Look, mut v: ui.View<Msg>) {
         words(mut v, "what", "${std.text.join([c.path.clone() for c in changes], ", ")} en ${r.name}, sobre ${r.branch}. Tu carpeta de trabajo no cambia.", 13.0, ui.FACE_REGULAR, k.muted)
         let field = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), radius: 7.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(10.0, 6.0) })
         words(mut v, "l1", "Título", 12.0, ui.FACE_MEDIUM, k.muted)
-        v.field(TITLE_KEY, "Título", s.title, ui.FieldSpec { style: field }) { move t => .Title { text: t } }
+        let waits = s.is_wording()
+        let closed = v.style(ui.Style { bg: .Some(k.raised), color: .Some(k.muted), radius: 7.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(10.0, 6.0) })
+        if waits { closed_field(mut v, "title-wait", "Título", closed) }
+        else { v.field(TITLE_KEY, "Título", s.title, ui.FieldSpec { style: field }) { move t => .Title { text: t } } }
+        // The fields show one line, and nobody should publish a text they could not read.
+        if !waits && char_count(s.title) > 58 { words(mut v, "whole-title", s.title, 12.5, ui.FACE_REGULAR, k.text) }
         words(mut v, "l2", "Descripción, si hace falta", 12.0, ui.FACE_MEDIUM, k.muted)
-        v.field("body", " ", s.body, ui.FieldSpec { style: field }) { move t => .Body { text: t } }
-        v.describe_label("Descripción")
+        if waits { closed_field(mut v, "body-wait", "Descripción", closed) }
+        else {
+            v.field("body", " ", s.body, ui.FieldSpec { style: field }) { move t => .Body { text: t } }
+            v.describe_label("Descripción")
+        }
+        if char_count(s.body) > 58 { words(mut v, "whole", s.body, 12.5, ui.FACE_REGULAR, k.text) }
+        if !(s.wording is .None) { v.row("wording", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if s.wording is .Working { ui.kit.spinner(mut v, "spin", 11.0, k.accent) }
+            words(mut v, "t", match s.wording {
+                .Working => "Claude está escribiendo el título y la descripción…"
+                .Failed => "Claude no pudo escribirlos. Escríbelos tú."
+                _ => "Propuesta de Claude. Revísala antes de publicar."
+            }, 12.0, ui.FACE_REGULAR, k.muted)
+        } }
         if s.protection is .Open { v.row("direct", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             v.col("l", ui.Box { w: .Fill, h: .Hug }) { mut v => words(mut v, "t", "Publicar directo en ${r.branch}, sin PR", 13.0, ui.FACE_REGULAR, k.text) }
             toggle(mut v, k, "on", "Publicar directo en ${r.branch}, sin PR", s.direct, .Direct)
         } }
         if s.toast is .Some(t) { if t.tone is .Bad { words(mut v, "err", t.text, 12.5, ui.FACE_REGULAR, k.bad) } }
-        dialog_buttons(mut v, k, if s.saving { "" } else if s.direct { "Publicar en ${r.branch}" } else { "Crear PR" }, .Main, .Publish)
+        let label = if s.direct { "Publicar en ${r.branch}" } else { "Crear PR" }
+        if waits { v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, k, "cancel", "Cancelar", .Quiet, .CloseDialog)
+            idle_button(mut v, k, "ok", label)
+        } }
+        else { dialog_buttons(mut v, k, if s.saving { "" } else { label }, .Main, .Publish) }
     }
     sheet(mut v, k, "publish-lot", s.dialog is .PublishLot, "Publicar el lote") { mut v =>
         let those = [o.at.clone() for o in s.lot.out]

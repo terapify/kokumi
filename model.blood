@@ -176,6 +176,17 @@ pub struct PublishRequest {
     pub direct: bool = false
 }
 
+/// A file of a pull request, before and after.
+@derive(std.Json, Eq)
+pub struct Rewrite { pub path: str, pub before: str = "", pub after: str }
+
+/// Asks for the title and the description of a pull request.
+@derive(std.Json, Eq)
+pub struct DescribeRequest { pub files: Vec<Rewrite> }
+
+@derive(std.Json, Eq)
+pub struct Described { pub title: str, pub body: str = "" }
+
 @derive(std.Json, Eq)
 pub struct Published {
     pub commit: str

@@ -59,6 +59,10 @@ pub enum Pulse { None, Working, Answered, Failed }
 @derive(Copy, Eq, Show)
 pub enum Compare { Mine, Disk, Pair }
 
+/// What Claude is doing with the title and the description of the publish dialog.
+@derive(Copy, Eq, Show)
+pub enum Wording { None, Working, Done, Failed }
+
 @derive(Copy)
 pub enum Dialog {
     None
@@ -89,6 +93,8 @@ pub enum Work {
     Scan { fetch: bool, turn: u64 }
     Publish { root: str, changes: Vec<Change> }
     Protect { root: str }
+    /// Claude writes the title and the description for the publish dialog that opened as number `turn`.
+    Describe { turn: u64 }
     Save { at: Target, text: str }
     Setup
     Open
@@ -261,6 +267,11 @@ pub struct State {
     pub dialog: Dialog = .None
     pub title: str = ""
     pub body: str = ""
+    pub wording: Wording = .None
+    /// The title on screen already got the caret.
+    pub title_shown: bool = false
+    /// Counts the publish dialogs, so a late answer never lands in another one.
+    asked: u64 = 0
     pub direct: bool = false
     /// Whether the open repo takes direct pushes; asked when the publish dialog opens.
     pub protection: Protection = .Unknown
@@ -562,13 +573,13 @@ pub fn State.on(mut s: State, move msg: Msg) {
             if s.chat_at(at) is .Some(i) { if !s.chats[i].busy { let _ = s.take_back(i) } }
         }
         .AskPublish => s.ask_publish()
-        .Title { text } => s.title = text
-        .Body { text } => s.body = text
+        .Title { text } => if !s.is_wording() { s.title = text }
+        .Body { text } => if !s.is_wording() { s.body = text }
         .Direct => s.direct = !s.direct && s.protection is .Open
         .Publish => {
             let root = s.at.root.clone()
             let changes = s.changes(root)
-            if s.saving || changes.is_empty() || s.title.trim().is_empty() { return }
+            if s.saving || s.is_wording() || changes.is_empty() || s.title.trim().is_empty() { return }
             let req = PublishRequest { root: root.clone(), title: s.title.clone(), body: s.body.clone(), changes: changes.clone(), direct: s.direct }
             s.saving = true
             s.carry(root, [c.path.clone() for c in changes])
@@ -944,6 +955,8 @@ pub fn State.opens_pull_request(s: State) -> bool {
 }
 
 fn State.ask_publish(mut s: State) {
+    // ⌘S again must not undo what is written, nor ask Claude twice.
+    if s.dialog is .Publish { return }
     let root = s.at.root.clone()
     let changes = s.changes(root)
     if changes.is_empty() { return }
@@ -952,13 +965,24 @@ fn State.ask_publish(mut s: State) {
     s.direct = false
     s.protection = .Unknown
     s.dialog = .Publish
+    s.asked += 1
+    s.title_shown = false
+    s.wording = .None
+    if s.snap.has_claude {
+        s.wording = .Working
+        let files = [Rewrite { path: c.path.clone(), before: s.snap.original(Target { root: root.clone(), path: c.path.clone() }), after: c.text.clone() } for c in changes]
+        s.jobs.push(Job { work: .Describe { turn: s.asked }, args: ["describe"], input: std.json.encode(DescribeRequest { files }) })
+    }
     if s.snap.repo(root) is .Some(r) {
         if !r.slug.is_empty() { s.jobs.push(Job { work: .Protect { root: root.clone() }, args: ["protection", r.slug.clone(), r.branch.clone()] }) }
     }
 }
 
-/// The dialog on screen starts with a title.
-fn State.asks_title(s: State) -> bool { s.dialog is .Publish || s.dialog is .PublishLot && s.lot_titled() }
+/// Claude is writing the text of the pull request, so the dialog waits for it.
+pub fn State.is_wording(s: State) -> bool { s.dialog is .Publish && s.wording is .Working }
+
+/// The dialog on screen starts with a title that can be typed.
+fn State.asks_title(s: State) -> bool { s.dialog is .Publish && !s.is_wording() || s.dialog is .PublishLot && s.lot_titled() }
 
 fn State.save(mut s: State, at: Target) {
     // Another one is on its way, and what it carries is written down.
@@ -1177,6 +1201,17 @@ pub fn State.finish(mut s: State, move work: Work, ok: bool, out: str, err: str)
         }
         .Protect { root } => {
             if root == s.at.root { s.protection = if ok { std.json.decode<Protection>(out) ?? .Unknown } else { .Unknown } }
+        }
+        .Describe { turn } => {
+            if turn != s.asked { return }
+            s.wording = .None
+            if !(s.dialog is .Publish) { return }
+            let said = if ok { std.json.decode<Described>(out) ?? Described { title: "" } } else { Described { title: "" } }
+            // The person can still write them, so this is not an error of the dialog.
+            if said.title.is_empty() { s.wording = .Failed; return }
+            s.title = said.title.clone()
+            s.body = said.body.clone()
+            s.wording = .Done
         }
         .Publish { root, changes } => {
             s.saving = false

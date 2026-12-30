@@ -110,6 +110,11 @@ pub fn run_command(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, s
         let req = try { std.json.decode<AuditRequest>(text)? } catch { std.json.Bad { .. } => fail bad_request() }
         return std.json.encode(audit(t, read_guide(t, c.globals), req, c)?)
     }
+    if name == "describe" {
+        let text = read_request()?
+        let req = try { std.json.decode<DescribeRequest>(text)? } catch { std.json.Bad { .. } => fail bad_request() }
+        return std.json.encode(describe(t, req, c)?)
+    }
     if name == "save" {
         let text = read_request()?
         let req = try { std.json.decode<SaveRequest>(text)? } catch { std.json.Bad { .. } => fail bad_request() }
@@ -132,7 +137,7 @@ pub fn run_command(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, s
         return std.json.encode(Said { message: connect(t, c.globals, req)? })
     }
     if name == "disconnect" && args.len() > 1 { return std.json.encode(Said { message: disconnect(t, c.globals, args[1])? }) }
-    fail oops("Uso: kokumi [scan [--fetch] | repo RUTA | publish | audit | save | adopt [--github] | repair ARCHIVO | connect | disconnect AGENTE]")
+    fail oops("Uso: kokumi [scan [--fetch] | repo RUTA | publish | describe | audit | save | adopt [--github] | repair ARCHIVO | connect | disconnect AGENTE]")
 }
 
 /// Runs a command for `main` and returns the exit status.

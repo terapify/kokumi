@@ -90,7 +90,20 @@ def write_answer(summary, findings, proposed):
     finish(answer)
 
 
+def describe():
+    sys.stdin.read()
+    time.sleep(WORK)
+    if os.environ.get("LAB_DESCRIBE_FAIL"):
+        sys.exit("Sin conexión")
+    print(json.dumps({"type": "result", "is_error": False, "structured_output": {
+        "language": "es",
+        "pr_title": "Corrige el comando de pruebas",
+        "pr_body": "El archivo pedía `pnpm test`, que no existe en package.json. Ahora pide `pnpm test:unit`."}}))
+
+
 def main():
+    if any('"pr_title"' in a for a in ARGS):
+        return describe()
     model = ARGS[ARGS.index("--model") + 1] if "--model" in ARGS else "opus"
     online = any("WebSearch" in a for a in ARGS)
     plans = any('"files"' in a for a in ARGS)

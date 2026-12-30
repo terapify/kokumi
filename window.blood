@@ -147,7 +147,6 @@ pub fn run_window(at: Target, tab: Tab) -> u8 needs { ui.WindowHost, Native, std
         if st.calls > 0 { sh.every("idle", std.time.seconds(60), .Tick) }
         if st.auto_fetch { sh.every("refresh", std.time.seconds(REFRESH_MIN * 60), .Refresh) }
     }, { _, st, mut v => draw(st, mut v) }, { mut st, move m, mut c =>
-        let was = st.asks_title()
         if m is .Edited {
             Native.wake_drain()
             // What was typed right before a shortcut has to count.
@@ -155,8 +154,11 @@ pub fn run_window(at: Target, tab: Tab) -> u8 needs { ui.WindowHost, Native, std
             while command_of(Native.take_command()) is .Some(what) { st.on(move what) }
         } else if m is .FocusTitle { c.focus(title_field(st.dialog is .PublishLot)) }
         else { st.on(move m) }
-        // The field takes the caret once it is on screen, one frame after the dialog opens.
-        if !was && st.asks_title() { c.after(std.time.millis(60), .FocusTitle) }
+        // The field takes the caret once it is on screen, one frame after it appears. An answer of
+        // Claude arrives between two messages, and the next tick gets here.
+        let titled = st.asks_title()
+        if titled && !st.title_shown { c.after(std.time.millis(60), .FocusTitle) }
+        st.title_shown = titled
         // Before the next frame, which draws them.
         st.refresh_rows()
     }) {

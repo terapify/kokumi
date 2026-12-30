@@ -34,7 +34,7 @@ La firma por defecto solo sirve en tu Mac. La primera vez, macOS puede pedir per
 
 1. Elige un archivo y escribe en **Editar**. Lo que escribes queda como borrador hasta que lo guardas o lo descartas.
 2. Revisa los cambios en **Diff**.
-3. **Crear PR…** te pide título y descripción. Si la rama no está protegida, ahí mismo puedes publicar directo. En los globales y en los repos sin remoto el botón es **Guardar**.
+3. **Crear PR…** abre el título y la descripción, y Claude los propone a partir del diff. Cuando termina puedes cambiarlos; si no pudo, los escribes tú. Si la rama no está protegida, ahí mismo puedes publicar directo. En los globales y en los repos sin remoto el botón es **Guardar**.
 
 Si tu disco tiene cambios que no están en la rama principal, Kokumi te ofrece pasarlos al borrador. Si un repo solo tiene `CLAUDE.md`, **Compartir con Codex** en el resumen prepara un `AGENTS.md` con ese texto y deja que `CLAUDE.md` lo importe.
 
@@ -57,7 +57,7 @@ Al usar una propuesta, las notas o hallazgos que resuelve quedan marcados. La ma
 
 **Internet.** Empieza apagado en cada chat, también al reabrirlo. Enciéndelo con el globo, junto al modelo, si Claude necesita algo reciente, como las recomendaciones para un modelo nuevo. Vale desde el siguiente mensaje y también si haces clic en **Auditar** desde ese chat. La respuesta lista lo que buscó y las páginas que abrió. Los cambios en lote no lo usan. Más en [Internet](#internet).
 
-**Modelo y esfuerzo.** Se eligen abajo de donde escribes y valen para todos los chats y los cambios en lote, desde el siguiente mensaje. **Predeterminado** es el modelo que Claude Code trae de fábrica: Kokumi lo corre sin leer tu `settings.json`, salvo con **Acceso completo**, que sí usa tu configuración. Cambiar de modelo abre otro proceso, así que se corta lo que Claude haya dejado corriendo.
+**Modelo y esfuerzo.** Se eligen abajo de donde escribes y valen para todos los chats y los cambios en lote, desde el siguiente mensaje. **Predeterminado** es el modelo que Claude Code trae de fábrica: Kokumi lo corre sin leer tu `settings.json`, salvo con **Acceso completo**, que sí usa tu configuración. Cambiar de modelo abre otro proceso, así que se corta lo que Claude haya dejado corriendo. El título y la descripción de un PR los escribe siempre Haiku.
 
 ### Los globales
 
@@ -116,7 +116,7 @@ Al reabrir un chat o una auditoría empieza otro proceso de Claude, que recibe t
 ## Seguridad y privacidad
 
 - **Tu sesión y tu plan.** Kokumi corre el programa oficial `claude -p` con tu propia sesión, y todo cuenta contra los límites de tu plan. No lee ni guarda credenciales.
-- **Qué se envía.** El texto del archivo y lo que Claude lea se envían a Claude.
+- **Qué se envía.** El texto del archivo y lo que Claude lea se envían a Claude. Al abrir **Crear PR…** se envía solo el diff, también si editaste a mano, y Claude no puede leer nada más.
 - **Qué puede hacer Claude.** Salvo con **Acceso completo**, solo leer, sin hooks y sin MCP: dentro del repo, o en tus repos y tus globales si el chat es de un global o de un lote. Si enciendes **Internet**, también busca en la web.
 - **Secretos.** No abre archivos cuyo nombre indica secretos (`.env`, llaves, `*secret*`, `*credential*` y otros), pero ninguna lista de nombres es completa: si un secreto está en un archivo común, podría leerlo.
 - **Qué queda guardado.** El historial vive solo en tu Mac, sin cifrar, y eliminar un chat o una auditoría lo borra del archivo. Claude Code no guarda copia de estas sesiones. Cada archivo tiene su proceso, que se cierra tras 10 minutos sin uso o al salir.
@@ -160,7 +160,7 @@ Todo se cambia en **Ajustes** (⌘, o el engrane), salvo el modelo y el esfuerzo
 | `fetch` | Si es `true` (así viene), consulta tus remotos al abrir y cada 15 minutos: `git ls-remote` y `git fetch` de la rama principal. Si la rama principal cambió de nombre, actualiza `origin/HEAD` en tu copia. No toca tus ramas ni tus archivos. |
 | `model` | El modelo que contesta: `fable`, `opus`, `sonnet`, `haiku` o el nombre completo de uno. Vacío, el que Claude Code trae de fábrica. |
 | `effort` | Cuánto piensa: `low`, `medium`, `high`, `xhigh` o `max`. Vacío, lo que Claude Code trae de fábrica. |
-| `audit_with_api_key` | Si es `true`, Claude puede usar tu `ANTHROPIC_API_KEY` y el consumo puede cobrarse a esa cuenta. Por defecto Kokumi la quita, para usar tu sesión de Claude Code. Vale para chats, auditorías y cambios en lote. |
+| `audit_with_api_key` | Si es `true`, Claude puede usar tu `ANTHROPIC_API_KEY` y el consumo puede cobrarse a esa cuenta. Por defecto Kokumi la quita, para usar tu sesión de Claude Code. Vale para chats, auditorías, cambios en lote y el texto de los PR. |
 
 En la misma carpeta quedan los borradores y el ancho de las columnas (`drafts.json`), el historial (`history.db`, SQLite) y los respaldos de los globales (`backups/`). Si el historial se daña, Kokumi lo aparta con la fecha en el nombre y empieza otro.
 

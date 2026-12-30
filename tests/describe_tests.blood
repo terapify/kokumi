@@ -1,0 +1,83 @@
+/// The title and the description that Claude writes for a pull request.
+namespace kokumi
+
+fn asking() -> State {
+    let s = loaded()
+    s.snap.has_claude = true
+    s.on(.Go { at: at("/web", "CLAUDE.md") })
+    s.write(at("/web", "CLAUDE.md"), "dos\n")
+    s.on(.AskPublish)
+    s
+}
+
+fn answer(mut s: State, turn: u64) { s.finish(.Describe { turn }, true, std.json.encode(Described { title: "Pide dos", body: "Antes pedía uno." }), "") }
+
+test "Claude proposes the text of a pull request from the diff" {
+    let s = asking()
+    let .Some(i) = s.jobs.find_index { j => j.work is .Describe { .. } } else { assert false; return }
+    let req = std.json.decode<DescribeRequest>(s.jobs[i].input)?
+    assert req.files == [Rewrite { path: "CLAUDE.md", before: "uno\n", after: "dos\n" }]
+    assert describe_prompt(req).contains("-uno\n+dos") && s.wording is .Working
+    answer(mut s, 1)
+    s.on(.AskPublish)
+    assert s.jobs.len() == 2
+    assert s.title == "Pide dos" && s.body == "Antes pedía uno." && s.wording is .Done
+}
+
+test "the dialog waits for Claude, and then the text is the person's" {
+    let s = asking()
+    s.on(.Title { text: "Mío" })
+    s.on(.Publish)
+    assert s.title == "Actualiza CLAUDE.md" && !s.saving && !s.asks_title()
+    answer(mut s, 1)
+    assert s.asks_title()
+    s.on(.Title { text: "Mío" })
+    s.on(.Publish)
+    assert s.title == "Mío" && s.saving
+}
+
+test "a late answer does not land in another dialog" {
+    let s = asking()
+    s.on(.CloseDialog)
+    s.on(.AskPublish)
+    answer(mut s, 1)
+    assert s.title == "Actualiza CLAUDE.md" && s.wording is .Working
+}
+
+test "a failure leaves the dialog as it was, without an error" {
+    let s = asking()
+    s.finish(.Describe { turn: 1 }, false, "", "sin conexión")
+    assert s.title == "Actualiza CLAUDE.md" && s.wording is .Failed && s.toast.is_none()
+    s.on(.Title { text: "Mío" })
+    assert s.title == "Mío"
+}
+
+test "the session that writes it uses Haiku with no tools, and the person's own session" {
+    let t = Tools { home: "/h", support: "/s", path: "", claude: "/bin/claude" }
+    let line = std.text.join(describe_command(t, false), " ")
+    assert line.contains("--model haiku") && line.contains("-u ANTHROPIC_API_KEY") && line.contains("--restricted") && line.contains("--no-session-persistence")
+    assert line.ends_with("--tools ") && !line.contains("--add-dir")
+    assert one_paragraph(" Uno\n\n dos ") == "Uno dos"
+}
+
+test "the diff goes on standard input and the answer comes back on one line" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kokumi")?
+        defer tmp.close()?
+        let l = lab(tmp.path())?
+        let t = l.t.clone()
+        let _ = l.sh(r#"
+cat > bin/claude <<'C'
+#!/bin/sh
+cat > "$HOME/prompt.txt"
+cat <<'J'
+{"type":"result","is_error":false,"structured_output":{"language":"es","pr_title":"Pide\ndos","pr_body":""}}
+J
+C
+chmod +x bin/claude"#, l.dir)?
+        t.claude = "${l.dir}/bin/claude"
+        let said = describe(t, DescribeRequest { files: [Rewrite { path: "CLAUDE.md", before: "uno\n", after: "dos\n" }] }, Config {})?
+        assert said == Described { title: "Pide dos" }
+        assert l.sh("cat prompt.txt", l.t.home)?.contains("-uno\n+dos")
+    }
+}
