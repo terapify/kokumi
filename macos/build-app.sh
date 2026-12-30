@@ -3,7 +3,8 @@
 set -eu
 cd "${0:h}/.."
 export PATH="$HOME/.blood/bin:$PATH"
-version=0.1.0
+version=$(sed -n 's/^ *version: "\([^"]*\)".*/\1/p' package.blood | head -1)
+[[ -n $version ]] || { echo "No encontré la versión en package.blood." >&2; exit 1; }
 app=build/Kokumi.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build --release -o "$app/Contents/MacOS/kokumi"
@@ -28,6 +29,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSDesktopFolderUsageDescription</key><string>Kokumi lee los CLAUDE.md y AGENTS.md de los repos que tengas en el Escritorio.</string>
 </dict></plist>
 PLIST
-codesign --force --options runtime --sign "${KOKUMI_SIGN:--}" "$app"
+# Notarizing needs the time from Apple. `release.sh` asks for it; the rest works without internet.
+stamp=--timestamp=none
+[[ -n ${KOKUMI_RELEASE:-} ]] && stamp=--timestamp
+codesign --force --options runtime $stamp --sign "${KOKUMI_SIGN:--}" "$app"
 codesign --verify --strict "$app"
 echo "Listo: $PWD/$app"
