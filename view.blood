@@ -745,7 +745,7 @@ pub const FULL_NAME: str = "Acceso completo"
 /// What the internet means for this conversation, for the tooltip.
 fn web_tip(c: Chat) -> str {
     let what = if c.web { "Internet está encendido. Claude busca en la web y abre documentación. Lo que busca sale de tu Mac." }
-        else { "Internet está apagado. Si lo enciendes, Claude busca en la web y abre documentación. Lo que busca sale de tu Mac." }
+        else { "Internet está apagado. Si lo enciendes, Claude busca en la web y abre documentación. Lo que busca sale de tu Mac. Conviene para auditar cuando sale un modelo nuevo." }
     "$what${wait_tip(c)}"
 }
 

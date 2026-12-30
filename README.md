@@ -44,6 +44,8 @@ Si tu disco tiene cambios que no están en la rama principal, Kokumi te ofrece p
 
 En la pestaña **Chat** de cada archivo pides un cambio o preguntas algo, y Claude contesta con el texto propuesto al lado. **Auditar** le pide revisar el archivo completo con tu **Guía de auditoría**, que se edita desde la barra lateral.
 
+Cuando salga un modelo nuevo, enciende **Internet** y audita tus archivos. Suele haber una guía nueva, y casi siempre algo que quitar. Si ya guardaste tu propia guía de auditoría, Kokumi no la cambia: las mejoras a la que trae no te llegan solas.
+
 1. Pide algo o haz clic en **Auditar**. Puedes detener a Claude en cualquier momento.
 2. Revisa la respuesta. A la izquierda están los motivos, que en un chat se llaman notas y en una auditoría, hallazgos; a la derecha, los cambios. Cada motivo se abre con un clic, dice qué cambio le toca y se puede marcar como atendido. Si ninguno explica un cambio, Kokumi lo señala.
 3. Omite los cambios que no quieras. Si pides otro ajuste, Claude parte del texto que elegiste.

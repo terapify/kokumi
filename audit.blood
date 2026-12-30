@@ -14,14 +14,20 @@ Busca, en este orden:
 3. Reglas vagas que no cambian lo que hace un agente ("escribe buen código").
 4. Repeticiones, y cosas que el agente descubre solo al leer el código.
 5. Énfasis de más: mayúsculas, "SIEMPRE", "NUNCA" o "CRÍTICO" donde basta con explicar la razón.
-6. Información importante que falta: cómo probar, qué no tocar, qué rompe producción.
+6. Reglas que compensaban fallas de un modelo anterior y que el actual ya no necesita.
+7. Información importante que falta: cómo probar, qué no tocar, qué rompe producción.
 
 Al proponer el texto nuevo:
 
 - Conserva la intención, el idioma y el tono de quien lo escribió.
 - No inventes comandos ni reglas. Si algo falta y no lo puedes comprobar, dilo como hallazgo.
-- Prefiere quitar antes que agregar. Menos de 200 líneas es una buena meta.
+- Prefiere quitar antes que agregar. La meta es menos de 200 líneas, que es lo que recomienda Claude Code para `CLAUDE.md`: todo el archivo entra en cada sesión, y uno largo se sigue peor. No borres algo útil solo para llegar a ella.
+- Pasar texto a otro archivo e importarlo con `@ruta` ordena, pero no ahorra: se carga igual.
+- Si no sabes por qué existe una regla, no la quites: dilo como hallazgo.
+- Un `AGENTS.md` lo leen varios agentes. Que un modelo ya no necesite una regla no basta para quitársela a los demás.
 - Si el archivo ya está bien, devuélvelo igual y dilo.
+
+Si tienes internet, busca la guía oficial más reciente para escribir instrucciones del modelo o agente que lee este archivo, y compárala con el texto. Usa solo fuentes oficiales y pon en el hallazgo la dirección y la fecha, si la página la trae. Si no tienes internet, no adivines qué recomienda la guía más reciente.
 """
 
 priv const SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["summary","findings","proposed"],"properties":{"summary":{"type":"string","description":"One or two sentences, in the language of the file. In a follow-up, answer the person here."},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","title","detail","edits"],"properties":{"severity":{"type":"string","enum":["high","medium","low"]},"title":{"type":"string"},"detail":{"type":"string"},"quote":{"type":"string","description":"The exact text of the file this is about, when there is one."},"edits":{"type":"array","description":"Every change the proposed text makes because of this finding. Empty when it changes nothing.","items":{"type":"object","additionalProperties":false,"required":["before","after"],"properties":{"before":{"type":"string","description":"A short exact copy of the current text, or empty when only adding."},"after":{"type":"string","description":"A short exact copy of the proposed text, or empty when only removing."}}}}}}},"proposed":{"type":"string","description":"The complete new text of the file, ready to save."}}}"#
@@ -49,6 +55,7 @@ La persona quiere cambiar algo de este archivo o preguntar por él. Haz lo que p
 - Si pide un cambio, los hallazgos son los cambios que hiciste, uno por cambio y con severidad `low`. Usa `high` solo si algo impide hacerlo o lo contradice.
 - Antes de escribir un comando, una ruta o el nombre de una herramienta, comprueba que existe, si tienes cómo.
 - Conserva el idioma, el tono y el orden del archivo.
+- Si pide acortar, limpiar o mejorar el archivo, la meta es menos de 200 líneas, que es lo que recomienda Claude Code para `CLAUDE.md`. No borres algo útil solo para llegar a ella. Pasar texto a otro archivo e importarlo con `@ruta` no ahorra: se carga igual. Si no sabes por qué existe una regla, déjala y dilo.
 - Lo que propones es solo el texto de este archivo. Si lo que pide también necesita cambiar otro y no lo puedes hacer aquí, dilo en `summary` y sugiere «Cambios en lote».
 
 Si pide que `CLAUDE.md` importe `AGENTS.md`:
