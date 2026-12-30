@@ -116,9 +116,20 @@ pub fn claude_reads(r: Repo, d: Doc) -> Reads {
     if blocked { .No } else { .Yes }
 }
 
-/// Codex reads AGENTS.md and nothing else by default.
-pub fn codex_reads(d: Doc) -> Reads {
-    if base_name(d.path) == "AGENTS.md" { .Yes } else { .No }
+/// Whether an agent of `agent_spots` loads a file of a repo when it works in that folder, with the
+/// settings it comes with. Every agent but Claude reads AGENTS.md. Grok adds CLAUDE.md to it, and
+/// OpenCode and Amp use CLAUDE.md only in a folder without an AGENTS.md.
+pub fn repo_reads(id: str, r: Repo, d: Doc) -> bool {
+    if id == "claude" { return claude_reads(r, d) is .Yes }
+    let dir = dir_name(d.path)
+    let agents = base_name(d.path) == "AGENTS.md"
+    // Only Claude looks inside .claude, and Grok for its CLAUDE.md.
+    if base_name(dir) == ".claude" { return id == "grok" && !agents }
+    if agents || id == "grok" { return true }
+    let beside = if dir.is_empty() { "AGENTS.md" } else { "$dir/AGENTS.md" }
+    if !has_doc(r, beside) { return id == "opencode" || id == "amp" }
+    // An AGENTS.md that is a link to this file.
+    if r.doc(beside) is .Some(a) { !a.link.is_empty() && import_target(a.path, a.link) == d.path } else { false }
 }
 
 /// The problems in one repo, worst first.
@@ -180,21 +191,21 @@ fn check_size(mut out: Vec<Notice>, path: str, text: str) {
     }
 }
 
-/// CLAUDE.md next to AGENTS.md: do both agents get the same instructions?
+/// CLAUDE.md next to AGENTS.md: do all agents get the same instructions?
 fn check_pair(r: Repo, mut out: Vec<Notice>) {
     let claude = has_doc(r, "CLAUDE.md")
     let agents = has_doc(r, "AGENTS.md")
     if claude && !agents {
-        out.push(notice(.Info, "", "Codex no recibe instrucciones", "Codex solo lee AGENTS.md y este repo no lo tiene en ${r.branch}."))
+        out.push(notice(.Info, "", "Falta AGENTS.md", "Codex y Antigravity solo leen AGENTS.md, y este repo no lo tiene en ${r.branch}."))
     }
     if !claude || !agents { return }
     let .Some(c) = r.doc("CLAUDE.md") else { return }
     let .Some(a) = r.doc("AGENTS.md") else { return }
     if r.text_of(c) == r.text_of(a) { return }
     if claude_reads(r, a) is .Yes { return }
-    // AGENTS.md may instead send Codex to CLAUDE.md in words.
+    // AGENTS.md may instead send the others to CLAUDE.md in words.
     if a.text.contains("CLAUDE.md") && line_count(a.text) < 15 { return }
-    out.push(notice(.Warn, "", "Claude y Codex leen cosas distintas", "CLAUDE.md y AGENTS.md no coinciden, y ninguno importa al otro. Con \"@AGENTS.md\" en CLAUDE.md, los dos comparten un solo archivo."))
+    out.push(notice(.Warn, "", "Tus agentes leen cosas distintas", "CLAUDE.md y AGENTS.md no coinciden, y ninguno importa al otro. Con \"@AGENTS.md\" en CLAUDE.md, todos comparten un solo archivo."))
 }
 
 /// The problems in the files every session loads.
